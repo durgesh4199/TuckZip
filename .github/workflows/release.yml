@@ -1,0 +1,22 @@
+# Pushing a version tag (such as v2.7) publishes a release with FastZip-Setup.exe attached.
+# The tag's message becomes the release notes.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Get the files for this version
+        run: gh repo clone "$GITHUB_REPOSITORY" . -- --depth 1 --branch "$GITHUB_REF_NAME"
+      - name: Publish the release
+        run: gh release create "$GITHUB_REF_NAME" FastZip-Setup.exe --verify-tag --title "FastZip ${GITHUB_REF_NAME#v}" --notes-from-tag
