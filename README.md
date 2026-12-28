@@ -1,39 +1,68 @@
-# FastZip
+<h1 align="center">FastZip</h1>
 
-A fast archiver for Windows with a dark, simple window and right-click menu entries.
+<p align="center"><b>A fast, simple file compressor for Windows.</b><br>
+Shrink files and folders in seconds, and open ZIP, RAR, 7Z and more.</p>
+
+<p align="center"><a href="https://github.com/durgesh4199/FastZip/releases/latest"><b>Download for Windows</b></a></p>
+
+<p align="center"><img src="docs/fastzip.png" width="620" alt="The FastZip window with two folders added and the four compression levels"></p>
+
+## What is FastZip?
+
+FastZip packs your files and folders into one smaller file, so they take less space and are easier to share or
+back up. It does the same job as WinRAR or 7-Zip, with a focus on speed: it uses all the cores of your
+processor at once.
+
+- **See it before you start.** Each level shows about how long it will take and how much space you'll save.
+- **Four levels**, from the quickest result to the smallest file.
+- **Right-click to use it.** "Compress with FastZip" and "Extract with FastZip" are in the File Explorer menu.
+- **Opens other archives too:** ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.
+- **Works offline.** Your files stay on your PC.
 
 ## Install
 
-Download and run [FastZip-Setup.exe](FastZip-Setup.exe) (64-bit Windows 10 or 11). It includes everything it
-needs, installs for your account only, and needs no administrator rights. The file isn't signed, so Windows may
-warn about it: click **More info**, then **Run anyway**.
+1. Download **FastZip-Setup.exe** from the [latest release](https://github.com/durgesh4199/FastZip/releases/latest).
+2. Run it. It includes everything it needs and doesn't ask for administrator rights.
 
-## Compress
+It needs 64-bit Windows 10 or 11. The file isn't signed, so Windows may show a warning: click **More info**, then
+**Run anyway**.
 
-| Mode | Makes | Good for |
+## Which level should I use?
+
+| Level | Best for | Creates |
 |---|---|---|
-| Instant | `.tar.zst` | The quickest result, light compression |
-| Turbo | `.tar.zst` | Fast, smaller file |
-| Balanced | `.tar.zst` | Most things |
-| Maximum | `.tar.xz` | The smallest file, slower |
+| **Instant** | Getting it done as quickly as possible | `.tar.zst` |
+| **Turbo** | Quick, with a smaller file | `.tar.zst` |
+| **Balanced** | Most things | `.tar.zst` |
+| **Maximum** | The smallest file, when you can wait | `.tar.xz` |
 
-Each mode shows about how long it will take and how much space it will save for the files you added.
+On one test folder (502 MB, about 12,300 files, 8-core PC), Balanced took 2.0 seconds and WinRAR's normal
+setting took 10.7 seconds, both for about 215 MB. Your results depend on your files and PC. Photos, videos and
+music are already compressed, so they hardly shrink with any program.
 
-## Extract
+## Good to know
 
-ZIP, RAR (also split), 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST. Password-protected archives aren't supported.
-Some RAR files made with a very large dictionary also need WinRAR to be installed.
+- FastZip can't open password-protected archives or add passwords.
+- Some RAR files made with a very large dictionary (over 64 MB) also need WinRAR to be installed.
+- To open a FastZip archive on another PC, use FastZip or another program that supports `.tar.zst` or `.tar.xz`.
 
-## Files
+<details>
+<summary><b>For developers</b></summary>
 
-- `fastzip.py`: the engine, also usable from the command line (Python 3.14 or newer)
-- `ui/`: the window (C#, WPF, .NET 10)
-- `setup/`, `make_setup.py`: the installer and the script that builds `FastZip-Setup.exe`
-- `menu.py`: adds or removes the right-click entries when running from source
-- `test_fastzip.py`: engine tests
-- `FastZip.exe`: the window on its own; needs `fastzip.py` next to it, .NET 10 and Python 3.14
+| File | What it is |
+|---|---|
+| `fastzip.py` | The engine and command line (Python 3.14 or newer, no other packages) |
+| `ui/` | The window (C#, WPF, .NET 10) |
+| `setup/`, `make_setup.py` | The installer, and the script that builds `FastZip-Setup.exe` |
+| `menu.py` | Adds or removes the right-click entries when running from source |
+| `test_fastzip.py` | Engine tests |
 
 ```
 python fastzip.py c photos.tar.zst C:\Photos --mode balanced
 python fastzip.py x photos.tar.zst -d D:\Restore
+python fastzip.py t photos.tar.zst
 ```
+
+`FastZip.exe` in this repository is only the window. It needs `fastzip.py` next to it, .NET 10 and Python 3.14.
+
+</details>

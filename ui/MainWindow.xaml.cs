@@ -223,7 +223,7 @@ public partial class MainWindow : Window
 
     async void OnCompress(object sender, RoutedEventArgs e)
     {
-        var mode = LevelButtons.First(b => b.IsChecked == true).Name.ToLowerInvariant();
+        var mode = (LevelButtons.FirstOrDefault(b => b.IsChecked == true) ?? Balanced).Name.ToLowerInvariant();
         var type = mode == "maximum" ? ".tar.xz" : ".tar.zst";
         var first = items[0];
         var name = first.IsFolder ? Path.GetFileName(first.FullPath) : Path.GetFileNameWithoutExtension(first.FullPath);
