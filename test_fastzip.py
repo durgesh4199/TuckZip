@@ -1,0 +1,189 @@
+"""Run with: python -m unittest -v test_fastzip"""
+import io
+import json
+import os
+import random
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+
+import fastzip as fz
+
+
+def tree(root):
+    found = {}
+    root = fz._long(root)
+    for folder, dirs, files in os.walk(root):
+        for d in dirs:
+            found[os.path.relpath(os.path.join(folder, d), root)] = None
+        for name in files:
+            path = os.path.join(folder, name)
+            with open(path, "rb") as f:
+                found[os.path.relpath(path, root)] = f.read()
+    return found
+
+
+class FastZipTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = self._tmp.name
+        self.src = os.path.join(self.dir, "src")
+        os.mkdir(self.src)
+        self.zst = os.path.join(self.dir, "a.tar.zst")
+
+    def put(self, name, data):
+        path = fz._long(os.path.join(self.src, *name.split("/")))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def sample(self):
+        rng = random.Random(1)
+        self.put("empty.txt", b"")
+        self.put("हिन्दी/फ़ाइल 😀.txt", "नमस्ते".encode())
+        self.put("deep/" + "/".join(["folder_with_long_name"] * 14) + "/x.txt", b"long path")
+        for size in (511, 512, 513, fz.SMALL_FILE, fz.SMALL_FILE + 1):
+            self.put(f"edge/{size}.bin", rng.randbytes(size))
+        self.put("big.mp4", rng.randbytes(20 * fz.MB))
+        self.put("text.log", b"the same line again\n" * 1_000_000)
+        os.mkdir(os.path.join(self.src, "empty folder"))
+
+    def test_round_trip_every_mode(self):
+        self.sample()
+        for mode in fz.MODES:
+            with self.subTest(mode):
+                archive = os.path.join(self.dir, mode + fz.MODES[mode].extension)
+                made = fz.create([self.src], archive, mode)
+                with open(archive, "rb") as f:       # the parallel path must be the one used
+                    self.assertTrue(fz._read_table(f) or fz._read_xz_table(f))
+                out = fz.extract(archive, os.path.join(self.dir, "out"))
+                self.assertEqual(made.problems + out.problems, [])
+                self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
+
+    def test_dates_are_kept(self):
+        path = self.put("a.txt", b"a")
+        os.utime(path, (1_600_000_000, 1_600_000_000))
+        fz.create([path], self.zst)
+        out = fz.extract(self.zst, self.dir)
+        self.assertEqual(os.path.getmtime(os.path.join(out.path, "a.txt")), 1_600_000_000)
+
+    def test_never_overwrites(self):
+        self.put("a.txt", b"a")
+        fz.create([self.src], self.zst)
+        first, second = (fz.extract(self.zst, self.dir).path for _ in range(2))
+        self.assertNotEqual(first, second)
+
+    def test_damage_is_detected(self):
+        self.put("a.bin", random.Random(2).randbytes(3 * fz.MB))
+        for mode in ("turbo", "maximum"):
+            archive = os.path.join(self.dir, "a" + fz.MODES[mode].extension)
+            fz.create([self.src], archive, mode)
+            with open(archive, "rb") as f:
+                good = f.read()
+            flipped = bytearray(good)
+            flipped[len(good) // 2] ^= 1
+            for bad in (bytes(flipped), good[:len(good) // 2], b"not an archive"):
+                with open(archive, "wb") as f:
+                    f.write(bad)
+                with self.subTest(mode), self.assertRaises(fz.ArchiveError):
+                    fz.test(archive)
+
+    def test_hostile_names_stay_inside(self):
+        names = ["../up.txt", "a/../../up.txt", "..\\up.txt", "C:\\evil.txt", "a.txt:stream", "CON"]
+        tar_path = os.path.join(self.dir, "bad.tar")
+        with tarfile.open(tar_path, "w") as t:
+            for n in names + ["/abs.txt"]:
+                info = tarfile.TarInfo(n)
+                info.size = 1
+                t.addfile(info, io.BytesIO(b"x"))
+            link = tarfile.TarInfo("link")
+            link.type, link.linkname = tarfile.SYMTYPE, "C:\\Windows"
+            t.addfile(link)
+        out = fz.extract(tar_path, os.path.join(self.dir, "out"))
+        self.assertEqual(len(out.problems), len(names) + 1)
+        self.assertEqual(tree(os.path.join(self.dir, "out")), {"bad": None, "bad\\abs.txt": b"x"})
+
+    def test_opens_ordinary_tar_xz(self):
+        path = os.path.join(self.dir, "plain.tar.xz")
+        self.put("a.txt", b"hello")
+        with tarfile.open(path, "w:xz") as t:
+            t.add(self.src, "s")
+        out = fz.extract(path, self.dir)
+        self.assertEqual(tree(out.path), {"s": None, "s\\a.txt": b"hello"})
+
+    def test_opens_zip(self):
+        path = os.path.join(self.dir, "z.zip")
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("d/a.txt", b"hello")
+            z.writestr("../up.txt", b"bad")
+        out = fz.extract(path, self.dir)
+        self.assertEqual(tree(out.path), {"d": None, "d\\a.txt": b"hello"})
+        self.assertEqual(len(out.problems), 1)
+
+    def test_cancel_keeps_existing_archive(self):
+        self.put("a.bin", bytes(5 * fz.MB))
+        with open(self.zst, "wb") as f:
+            f.write(b"old")
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(fz.Cancelled):
+            fz.create([self.src], self.zst, cancel=stop)
+        with open(self.zst, "rb") as f:
+            self.assertEqual(f.read(), b"old")
+        self.assertFalse(os.path.exists(self.zst + ".partial"))
+
+    def serve(self, job, after=None):
+        p = subprocess.Popen([sys.executable, "-I", fz.__file__, "serve"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p.stdin.write(json.dumps(job).encode() + b"\n")
+        p.stdin.flush()
+        if after is not None:
+            time.sleep(after)
+            p.stdin.close()             # what happens when the window disappears
+        lines = [json.loads(x) for x in p.stdout]
+        p.wait(20)
+        p.stdout.close()
+        p.stdin.close()
+        return lines
+
+    def test_window_protocol(self):
+        self.put("फ़ाइल.bin", random.Random(3).randbytes(30 * fz.MB))
+        job = {"action": "create", "paths": [self.src], "archive": self.zst, "mode": "balanced"}
+        lines = self.serve(job)
+        self.assertEqual(lines[-1]["type"], "done")
+        steps = [x["done"] for x in lines if x["type"] == "progress"]
+        self.assertEqual(steps, sorted(steps))
+        out = self.serve({"action": "extract", "archive": self.zst, "folder": self.dir})[-1]
+        self.assertEqual(tree(os.path.join(out["path"], "src")), tree(self.src))
+        self.assertEqual(self.serve({"action": "test", "archive": self.src})[-1]["type"], "error")
+
+    def test_window_gone_stops_job_quickly(self):
+        words = [b"%d,%d\n" % (i, i * i % 9973) for i in range(3_000_000)]
+        self.put("slow.csv", b"".join(words))
+        archive = os.path.join(self.dir, "a.tar.xz")
+        start = time.monotonic()
+        lines = self.serve({"action": "create", "paths": [self.src], "archive": archive,
+                            "mode": "maximum"}, after=1.5)
+        self.assertEqual(lines[-1]["type"], "cancelled")
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual([n for n in os.listdir(self.dir) if n.startswith("a.tar.xz")], [])
+
+    def test_archive_inside_source_and_same_names(self):
+        self.put("one/x/1.txt", b"1")
+        self.put("two/x/2.txt", b"2")
+        inside = os.path.join(self.src, "one", "x", "self.tar.zst")
+        r = fz.create([os.path.join(self.src, "one", "x"), os.path.join(self.src, "two", "x")], inside)
+        self.assertEqual(r.files, 2)
+        out = fz.extract(inside, os.path.join(self.dir, "out"))
+        self.assertEqual(set(tree(out.path)), {"x", "x\\1.txt", "x (2)", "x (2)\\2.txt"})
+
+
+if __name__ == "__main__":
+    unittest.main()

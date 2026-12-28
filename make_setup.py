@@ -1,0 +1,106 @@
+"""Build FastZip-Setup.exe: one file that installs FastZip on any 64-bit Windows 10 or 11 PC.
+
+    python make_setup.py <empty folder for temporary files>
+
+It holds the window with its own .NET, the engine with its own small Python, and an uninstaller.
+Needs the .NET 10 SDK. Nothing is downloaded.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from importlib.util import MAGIC_NUMBER
+import marshal
+
+import menu
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FRAMEWORK = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+PACKAGES = os.path.join(os.path.expanduser("~"), ".nuget", "packages")
+MODULES = ("_bz2.pyd", "_ctypes.pyd", "_lzma.pyd", "_zstd.pyd", "select.pyd", "unicodedata.pyd", "libffi-8.dll")
+LEAVE_OUT = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "site-packages", "__pycache__", "venv",
+             "pydoc_data", "lib2to3", "sqlite3", "turtle.py", "_pyrepl"}
+
+
+def run(*command):
+    done = subprocess.run(command, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    if done.returncode:
+        sys.exit(done.stdout)
+
+
+def bundle_python(to):
+    os.makedirs(to)
+    base = sys.base_prefix
+    for name in ("python.exe", "python3.dll", "python314.dll", "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"):
+        shutil.copy2(os.path.join(base, name), to)
+    for name in MODULES:
+        shutil.copy2(os.path.join(base, "DLLs", name), to)
+    lib = os.path.join(base, "Lib")
+    with zipfile.ZipFile(os.path.join(to, "python314.zip"), "w", zipfile.ZIP_STORED) as z:     # the setup compresses it
+        for folder, folders, names in os.walk(lib):
+            folders[:] = sorted(f for f in folders if f not in LEAVE_OUT)
+            for name in sorted(names):
+                if name.endswith(".py") and name not in LEAVE_OUT:
+                    path = os.path.join(folder, name)
+                    inside = os.path.relpath(path, lib).replace("\\", "/")
+                    with open(path, "rb") as f:
+                        code = compile(f.read(), inside, "exec", dont_inherit=True)
+                    z.writestr(zipfile.ZipInfo(inside + "c"), MAGIC_NUMBER + bytes(12) + marshal.dumps(code))
+    with open(os.path.join(to, "python314._pth"), "w", encoding="utf-8") as f:
+        f.write("python314.zip\n.\n")           # look nowhere else, so another Python can't interfere
+
+
+def compile_setup(output, work, payload=None):
+    run(os.path.join(FRAMEWORK, "csc.exe"), "/nologo", "/target:winexe", "/optimize+", "/platform:anycpu",
+        "/out:" + output, "/lib:" + os.path.join(FRAMEWORK, "WPF"),
+        "/win32icon:" + os.path.join(HERE, "ui", "FastZip.ico"),
+        "/win32manifest:" + os.path.join(HERE, "setup", "app.manifest"),
+        *(f"/reference:{name}.dll" for name in ("PresentationFramework", "PresentationCore", "WindowsBase",
+                                                "System.Xaml", "System.IO.Compression")),
+        "/resource:" + os.path.join(work, "types.txt") + ",types",
+        *(["/resource:" + payload + ",payload"] if payload else []),
+        os.path.join(work, "Version.cs"), os.path.join(HERE, "setup", "Setup.cs"))
+
+
+def main():
+    if len(sys.argv) != 2 or (os.path.isdir(sys.argv[1]) and os.listdir(sys.argv[1])):
+        sys.exit(__doc__)
+    work = os.path.abspath(sys.argv[1])
+    app, empty = os.path.join(work, "app"), os.path.join(work, "no-downloads")
+    os.makedirs(empty)
+    with open(os.path.join(HERE, "ui", "FastZip.csproj"), encoding="utf-8-sig") as f:
+        version = re.search(r"<Version>(.*?)</Version>", f.read())[1]
+
+    run("dotnet", "publish", os.path.join("ui", "FastZip.csproj"), "-c", "Release", "--artifacts-path",
+        os.path.join(work, "build"), "-o", app, "-p:SelfContained=true", "-p:RestoreSources=" + empty,
+        "-p:NuGetAudit=false")
+    shutil.copy2(os.path.join(HERE, "fastzip.py"), app)
+    bundle_python(os.path.join(app, "python"))
+    notices = os.path.join(PACKAGES, "microsoft.netcore.app.runtime.win-x64")
+    notices = os.path.join(notices, sorted(os.listdir(notices))[-1])
+    os.makedirs(os.path.join(app, "licenses"))
+    for name in ("LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT"):
+        shutil.copy2(os.path.join(notices, name), os.path.join(app, "licenses", "dotnet-" + name))
+
+    with open(os.path.join(work, "types.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(menu.TYPES))
+    with open(os.path.join(work, "Version.cs"), "w", encoding="utf-8") as f:
+        f.write('using System.Reflection;\n[assembly: AssemblyTitle("FastZip Setup")]\n'
+                f'[assembly: AssemblyProduct("FastZip")]\n[assembly: AssemblyVersion("{version}.0")]\n')
+    compile_setup(os.path.join(app, "Uninstall.exe"), work)
+
+    payload = os.path.join(work, "payload.zip")
+    with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for folder, _, names in os.walk(app):
+            for name in names:
+                path = os.path.join(folder, name)
+                z.write(path, os.path.relpath(path, app))
+    output = os.path.join(HERE, "FastZip-Setup.exe")
+    compile_setup(output, work, payload)
+    print(f"{output}: {os.path.getsize(output) / 1e6:.1f} MB")
+
+
+if __name__ == "__main__":
+    main()

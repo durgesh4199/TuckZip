@@ -1,0 +1,1489 @@
+"""FastZip engine and command line.
+
+Archives are standard files made of independent chunks, so every CPU thread can
+compress or decompress at once:
+  instant, turbo, balanced  .tar.zst (Zstandard, with a "zstd seekable" table at the end)
+  maximum                   .tar.xz  (LZMA2, one xz stream per chunk)
+It also unpacks ZIP, RAR, 7z, ISO, CAB and other tar, gz, xz, bz2 and zst files.
+
+    python fastzip.py c photos.tar.zst C:\\Photos --mode balanced
+    python fastzip.py x photos.tar.zst -d D:\\Restore
+    python fastzip.py t photos.tar.zst
+"""
+import argparse
+import bz2
+import contextlib
+import ctypes
+import gzip
+import itertools
+import json
+import lzma
+import math
+import os
+import queue
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import zipfile
+import zlib
+from collections import deque
+from compression import zstd
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+
+MB = 1024 * 1024
+THREADS = os.cpu_count() or 4
+CHUNK = 16 * MB                # how much data one thread takes at a time
+SAMPLE = 2 * MB                # size of the pieces that an estimate is based on
+STREAM_THREADS = 8             # more than that only get in each other's way
+STREAM_CHUNK = 4 * MB          # the chunks of the Instant mode
+STARTING = 0.15                # seconds until the engine runs
+SMALL_FILE = 1 * MB            # bigger files are read and written in pieces
+IO_THREADS = 8
+MAX_FRAME = 1024 * MB          # refuse to trust a seek table with bigger frames
+SKIP_MAGIC = 0x184D2A5E
+SEEK_MAGIC = 0x8F92EAB1
+ARCHIVE_TYPES = (".tar.zst", ".tzst", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz",
+                 ".tar.bz2", ".tbz2", ".rar", ".7z", ".iso", ".cab")
+# RAR, 7z, CAB and ISO, by the bytes they are recognised by. A part of Windows reads those.
+VIA_WINDOWS = ((0, b"Rar!\x1a\x07"), (0, b"7z\xbc\xaf\x27\x1c"), (0, b"MSCF"), (32769, b"CD001"))
+# Compressed files that may have a tar inside, or just one file.
+SINGLE = ((b"\x1f\x8b", gzip.open), (b"BZh", bz2.open), (b"\xfd7zXZ\0", lzma.open),
+          (b"\x28\xb5\x2f\xfd", zstd.open))
+UNRAR = os.path.join(os.environ.get("ProgramFiles", ""), "WinRAR", "UnRAR.exe")
+LOCKED = "This archive is password protected, which FastZip can't open."
+BINARY = getattr(os, "O_BINARY", 0)
+P = zstd.CompressionParameter
+
+
+@dataclass(frozen=True)
+class Mode:
+    options: dict = field(default_factory=dict)
+    xz: bool = False
+    stream: bool = False       # pack files while still finding them, in the order they are found
+
+    @property
+    def extension(self):
+        return ".tar.xz" if self.xz else ".tar.zst"
+
+
+# Also look for repeats far back, up to 16 MB. That finds copies of whole files.
+FAR = {P.window_log: 24, P.enable_long_distance_matching: 1}
+MODES = {
+    "instant": Mode({P.compression_level: -1}, stream=True),
+    "turbo": Mode({P.compression_level: 2, **FAR}),
+    # Level 6 with search tables that fit in the processor's cache. Its normal ones don't
+    # once every thread has a set, and then the threads mostly wait for memory.
+    "balanced": Mode({
+        P.compression_level: 6, P.strategy: zstd.Strategy.lazy2, P.hash_log: 18, P.chain_log: 17,
+        P.search_log: 4, P.min_match: 4, P.target_length: 16, **FAR}),
+    "maximum": Mode(xz=True),
+}
+
+
+class Cancelled(Exception):
+    pass
+
+
+class ArchiveError(Exception):
+    pass
+
+
+class Unsupported(ArchiveError):
+    pass
+
+
+@dataclass
+class Result:
+    path: str
+    files: int = 0
+    original: int = 0
+    packed: int = 0
+    seconds: float = 0.0
+    problems: list = field(default_factory=list)
+
+
+def _no_progress(done, total, name):
+    pass
+
+
+def _long(path):
+    """Let Windows handle paths longer than 260 characters."""
+    path = os.path.abspath(path)
+    if os.name != "nt" or path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def _free_memory():
+    if os.name != "nt":
+        return 4096 * MB
+
+    class Status(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+            (n, ctypes.c_ulonglong) for n in
+            ("total", "avail", "tpage", "apage", "tvirt", "avirt", "ext")]
+
+    status = Status(size=ctypes.sizeof(Status))
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    return status.avail
+
+
+# ---------------------------------------------------------------- compressing
+
+def _words(text):
+    return frozenset("." + word for word in text.split())
+
+
+OTHER, PROGRAM, MEDIA, PACKED = range(4)
+KINDS = {
+    PROGRAM: _words("exe dll so dylib sys ocx pyd node a lib obj o bundle"),
+    MEDIA: _words("wav aif aiff bmp tga tif tiff psd exr hdr dds raw ico"),      # not compressed yet
+    PACKED: _words("7z aac apk avif avi br bz2 cab docx flac gif gz heic jar jpeg jpg jxl lz4 m4a m4v "
+                   "mkv mov mp3 mp4 mpeg mpg nupkg ogg ogv opus pdf png pptx rar tgz unitypackage webm "
+                   "webp whl wma wmv woff woff2 xlsx xz zip zst"),
+}
+
+
+def _group(file):
+    """Files of one group are compressed together, apart from the others."""
+    ext = os.path.splitext(file[1])[1].lower()
+    kind = next((k for k, words in KINDS.items() if ext in words), OTHER)
+    return kind, ext if kind in (MEDIA, PACKED) else ""
+
+
+def _find(paths, skip, problems, cancel, folder, file):
+    """Call folder() and file() with (disk path, name in archive, stat) for all there is."""
+    used = set()
+    skip_names = {os.path.basename(p).lower() for p in skip}
+
+    def walk(path, name, st):
+        if cancel.is_set():
+            raise Cancelled
+        try:
+            entries = list(os.scandir(path))
+        except OSError as e:
+            problems.append(f"{name}: {e.strerror}")
+            return
+        folder(path, name, st)
+        for e in entries:
+            child = f"{name}/{e.name}"
+            try:
+                child.encode()
+                if e.is_symlink() or e.is_junction():
+                    problems.append(f"{child}: link skipped")
+                elif e.is_dir():
+                    walk(e.path, child, e.stat())
+                elif e.name.lower() not in skip_names or os.path.normcase(e.path) not in skip:
+                    st = e.stat()
+                    # A folder listing can be out of date, and big files must not be cut short.
+                    file(e.path, child, st if st.st_size <= SMALL_FILE else os.stat(e.path))
+            except OSError as err:
+                problems.append(f"{child}: {err.strerror}")
+            except UnicodeError:
+                problems.append(f"{child.encode('utf-8', 'replace').decode()}: name can't be stored")
+
+    for path in paths:
+        full = os.path.abspath(path)
+        if not os.path.exists(full):
+            raise ArchiveError(f"Not found: {path}")
+        base = os.path.basename(full) or os.path.splitdrive(full)[0].strip(":\\") or "files"
+        name, n = base, 2
+        while name.lower() in used:
+            name, n = f"{base} ({n})", n + 1
+        used.add(name.lower())
+        long = _long(full)
+        if os.path.isdir(long):
+            walk(long, name, os.stat(long))
+        elif os.path.normcase(long) not in skip:
+            file(long, name, os.stat(long))
+
+
+def _scan(paths, skip, problems, cancel):
+    """Return (folders, files) as sorted lists of what _find finds."""
+    folders, files = [], []
+    _find(paths, skip, problems, cancel, lambda *f: folders.append(f), lambda *f: files.append(f))
+    # Similar files next to each other compress better, and copies usually share a name.
+    files.sort(key=lambda f: (_group(f), os.path.splitext(f[1])[1].lower(),
+                              os.path.basename(f[1]).lower(), f[1].lower()))
+    return folders, files
+
+
+def _header(name, size, mtime, folder=False):
+    """One tar header. Made by hand when it can be, as tarfile takes ten times as long."""
+    mtime, raw = max(0, int(mtime)), name.encode() + b"/" * folder
+    cut = raw.find(b"/", len(raw) - 101) if len(raw) > 100 else 0
+    if not name.isascii() or not 0 <= cut <= 155 or cut == len(raw) - 1 or max(size, mtime) >= 8 ** 11:
+        info = tarfile.TarInfo(name)
+        info.size, info.mtime, info.mode = size, mtime, 0o755 if folder else 0o644
+        if folder:
+            info.type = tarfile.DIRTYPE
+        return info.tobuf(tarfile.PAX_FORMAT, "utf-8", "strict")
+    prefix, leaf = (raw[:cut], raw[cut + 1:]) if cut else (b"", raw)
+    head = (leaf.ljust(100, b"\0") + (b"0000755\0" if folder else b"0000644\0") + b"0000000\0" * 2
+            + b"%011o\0%011o\0" % (size, mtime) + b" " * 8 + (b"5" if folder else b"0") + bytes(100)
+            + b"ustar\x0000" + bytes(80) + prefix.ljust(167, b"\0"))
+    return b"%b%06o\0 %b" % (head[:148], sum(head), head[156:])
+
+
+class _BigFile:
+    """A file that several threads each compress a part of."""
+
+    def __init__(self, path, name, size):
+        self.path, self.name, self.size = path, name, size
+        self.lock, self.file, self.problem = threading.Lock(), None, None
+
+    def read(self, start, length, meter):
+        """Return the bytes, or None if the file can't be opened and has to be left out."""
+        with self.lock:                          # one at a time, so the disk reads in sequence
+            if self.file is None and self.problem is None:
+                try:
+                    self.file = open(self.path, "rb", buffering=0)
+                except OSError as e:
+                    self.problem = f"{self.name}: {e.strerror}"
+            if self.file is None:
+                return None
+            parts, left = [], length
+            try:
+                self.file.seek(start)
+                while left and (data := self.file.read(min(left, 4 * MB))):
+                    parts.append(data)
+                    left -= len(data)
+                    meter.tick(len(data) / 2)
+            except OSError:
+                pass
+            if left:
+                # The header already promised the full size, so keep the archive valid.
+                parts.append(bytes(left))
+                self.problem = f"{self.name}: could not be read fully, end filled with zeros"
+            return b"".join(parts)
+
+    def close(self):
+        if self.file:
+            self.file.close()
+
+
+class _Chunk:
+    """A part of the archive that one thread reads and compresses on its own."""
+
+    def __init__(self, kind):
+        self.kind, self.size, self.parts = kind, 0, []
+
+    @property
+    def effort(self):
+        return self.size * (2 if self.kind == MEDIA else 1)      # LZMA2 needs longest for those
+
+
+def _plan(folders, files, limit):
+    """Divide the work into chunks of at most about `limit` bytes. Also return the big files."""
+    chunks, big = [], []
+    if folders:
+        chunks.append(_Chunk(OTHER))
+        chunks[0].parts = [_header(name, 0, st.st_mtime, folder=True) for _, name, st in folders]
+    for (kind, _), group in itertools.groupby(files, _group):
+        group = list(group)
+        total = sum(512 + (st.st_size + 511) // 512 * 512 for _, _, st in group)
+        left = math.ceil(total / limit)
+        goal = math.ceil(total / left)           # equal chunks, so the threads finish together
+        chunk = None
+        for path, name, st in group:
+            source, start = path, 0
+            if st.st_size > SMALL_FILE:
+                source = _BigFile(path, name, st.st_size)
+                big.append(source)
+            while True:
+                if chunk is None or chunk.size >= goal and left:
+                    chunk, left = _Chunk(kind), left - 1
+                    chunks.append(chunk)
+                length = st.st_size - start
+                if source is not path and left:
+                    length = min(length, goal - chunk.size)
+                chunk.parts.append((source, name, st, start, length))
+                chunk.size += 512 + (length + 511) // 512 * 512
+                start += length
+                if start >= st.st_size:
+                    break
+    chunks[-1].parts.append(bytes(1024))         # marks the end of a tar file
+    return chunks, big
+
+
+def _read_whole(path, size):
+    fd = os.open(path, os.O_RDONLY | BINARY)     # open() costs twice as much per file
+    try:
+        data = os.read(fd, size + 1)
+        if len(data) != size:                    # it changed since we looked
+            if os.fstat(fd).st_size > size + 64 * MB:
+                raise OSError(0, "is growing too fast, try again later")
+            parts = [data]
+            while data := os.read(fd, MB):
+                parts.append(data)
+            data = b"".join(parts)
+        return data
+    finally:
+        os.close(fd)
+
+
+@dataclass
+class _Tally:
+    files: int = 0
+    original: int = 0
+    problems: list = field(default_factory=list)
+
+
+def _read_chunk(chunk, meter, tally):
+    """Yield the tar data piece by piece, and count what is in it."""
+    unreported = 0                               # thousands of tiny updates would slow all threads down
+    for part in chunk.parts:
+        if isinstance(part, bytes):
+            yield part
+            continue
+        source, name, st, start, length = part
+        meter.name = name
+        if isinstance(source, _BigFile):
+            data = source.read(start, length, meter)
+            if data is None:
+                continue
+            size, last = source.size, start + length == source.size
+        else:
+            try:
+                data = _read_whole(source, st.st_size)
+            except OSError as e:
+                tally.problems.append(f"{name}: {e.strerror}")
+                continue
+            size, last = len(data), True
+            unreported += size / 2
+            if unreported > MB / 8:
+                meter.tick(unreported)
+                unreported = 0
+        if start == 0:
+            yield _header(name, size, st.st_mtime)
+            tally.files += 1
+        tally.original += len(data)
+        yield data
+        if last and size % 512:
+            yield bytes(-size % 512)
+    meter.tick(unreported)
+
+
+def _sample(data, count, size):
+    view, step = memoryview(data), len(data) // count // 4096 * 4096
+    return b"".join(view[i * step:i * step + size] for i in range(count)) if step > size else data
+
+
+def _looks_packed(data):
+    """True when samples (photos, video, zips) barely shrink: don't waste time."""
+    sample = _sample(data, 16, 32768)
+    return len(zstd.compress(sample, 1)) > 0.98 * len(sample)
+
+
+def _number(n):
+    """A number the way .xz files store it: 7 bits per byte, lowest first."""
+    out = bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes(out) + bytes([n])
+
+
+def _xz_stored(data):
+    """An .xz stream that holds the data as it is. LZMA2 itself has no fast way to give up."""
+    def signed(part):
+        return part + struct.pack("<I", zlib.crc32(part))
+
+    view, flags = memoryview(data), b"\0\1"                       # \1: checked with CRC32
+    body = [signed(b"\2\0\x21\1\x08\0\0\0")]                    # one LZMA2 block follows
+    for at in range(0, len(data), 65536):
+        piece = view[at:at + 65536]
+        body += b"\2" if at else b"\1", struct.pack(">H", len(piece) - 1), piece
+    body.append(b"\0")
+    size = sum(map(len, body))
+    index = b"\0\1" + _number(size + 4) + _number(len(data))
+    index = signed(index + bytes(-len(index) % 4))
+    footer = struct.pack("<I", len(index) // 4 - 1) + flags
+    return b"".join((b"\xfd7zXZ\0", signed(flags), *body, bytes(-size % 4),
+                     struct.pack("<I", zlib.crc32(data)), index,
+                     struct.pack("<I", zlib.crc32(footer)), footer, b"YZ"))
+
+
+def _xz_filters(data, kind):
+    """Pick the LZMA2 settings that suit the data. None if it should just be stored."""
+    def lzma2(preset=6, **extra):
+        return {"id": lzma.FILTER_LZMA2, "preset": preset, "dict_size": max(4096, len(data)), **extra}
+
+    if _looks_packed(data):
+        # Even the lowest setting is slow on this, so only use it if there are files that are
+        # in there twice.
+        quick = zstd.compress(data, options={P.compression_level: 1, **FAR})
+        return [lzma2(0)] if len(quick) < 0.99 * len(data) else None
+    if kind == PROGRAM:
+        return [{"id": lzma.FILTER_X86}, lzma2()]
+    if kind != MEDIA:
+        return [lzma2()]
+    # Sound and plain images: storing the difference between samples or pixels often helps
+    # a lot, but how far apart those are varies. Try each distance on a small part.
+    sample = _sample(data, 16, 65536)
+
+    def filters(distance, bits, preset):
+        if not distance:
+            return [lzma2(preset)]
+        return [{"id": lzma.FILTER_DELTA, "dist": distance}, lzma2(preset, lc=0, lp=bits, pb=bits)]
+
+    best = min(((0, 0), (1, 0), (2, 1), (3, 0), (4, 2), (6, 1), (8, 2)),
+               key=lambda c: len(lzma.compress(sample, filters=filters(*c, 1))))
+    return filters(*best, 6)
+
+
+def _pack_stream(chunk, mode, meter, tally):
+    """Compress in small steps. Those fit in the processor's cache and use the same memory again,
+    while asking Windows for new memory would take longer than the compressing."""
+    step, size, out, held, waiting = MB // 4, 0, [], [], 0
+    c = zstd.ZstdCompressor(options={**mode.options, P.checksum_flag: 1})
+
+    def flush():
+        view = memoryview(held[0] if len(held) == 1 else b"".join(held))
+        for at in range(0, len(view), step):
+            out.append(c.compress(view[at:at + step]))
+            meter.tick(len(view[at:at + step]) / 2)
+        held.clear()
+
+    for piece in _read_chunk(chunk, meter, tally):
+        size += len(piece)
+        if held and waiting + len(piece) > step:
+            flush()
+            waiting = 0
+        held.append(piece)
+        waiting += len(piece)
+    if held:
+        flush()
+    out.append(c.flush())
+    return b"".join(out), size
+
+
+def _pack(chunk, mode, meter):
+    """Read and compress one chunk. Runs in a worker thread."""
+    tally = _Tally()
+    if mode.stream:
+        return *_pack_stream(chunk, mode, meter, tally), tally
+    data = b"".join(_read_chunk(chunk, meter, tally))
+    return _compress(data, chunk.kind, mode, meter, tally.original / 2 / (len(data) or 1)), len(data), tally
+
+
+def _compress(data, kind, mode, meter, share):
+    filters = _xz_filters(data, kind) if mode.xz else None
+    if filters:
+        c = lzma.LZMACompressor(check=lzma.CHECK_CRC64, filters=filters)
+        # LZMA2 is slow, so go in small steps to report progress and notice Cancel.
+        view, out = memoryview(data), []
+        for at in range(0, len(data), MB // 4):
+            out.append(c.compress(view[at:at + MB // 4]))
+            meter.tick(len(view[at:at + MB // 4]) * share)
+        out.append(c.flush())
+        packed = b"".join(out)
+    else:
+        if mode.xz:
+            packed = _xz_stored(data)
+        else:
+            packed_already = not mode.stream and _looks_packed(data)
+            options = {P.compression_level: 1, **FAR} if packed_already else mode.options
+            packed = zstd.compress(data, options={**options, P.checksum_flag: 1})
+        meter.tick(len(data) * share)
+    return packed
+
+
+class _Meter:
+    """Progress and cancelling, shared by the threads of one job."""
+
+    def __init__(self, total, progress, cancel):
+        self.total, self.progress, self.cancel = total, progress, cancel
+        self.name, self.done, self.failed, self.lock = "", 0, False, threading.Lock()
+
+    def tick(self, amount):
+        if self.failed or self.cancel.is_set():
+            raise Cancelled
+        with self.lock:
+            self.done += amount
+
+    def report(self):
+        self.progress(min(int(self.done), self.total), self.total, self.name)
+
+
+def _in_order(pool, workers, work, chunks, meter):
+    """Run `work` on all chunks at once, but yield the results in order."""
+    jobs, ahead = {}, 2 * workers
+    if len(chunks) <= ahead:                     # slowest first, or the others wait for it at the end
+        for i in sorted(range(len(chunks)), key=lambda i: -chunks[i].effort):
+            jobs[i] = pool.submit(work, chunks[i])
+    for i in range(len(chunks)):
+        for j in range(i, min(i + ahead, len(chunks))):
+            if j not in jobs:
+                jobs[j] = pool.submit(work, chunks[j])
+        while not wait([jobs[i]], timeout=0.05).done:
+            if meter.cancel.is_set():
+                raise Cancelled
+            meter.report()
+        yield jobs.pop(i).result()
+
+
+def _share_out(mode):
+    """Choose the number of threads and the chunk size, using half of the free memory at most."""
+    spare, need = _free_memory() // 2, 14 if mode.xz else 4      # bytes of memory per byte of data
+    chunk = max(8 * MB, min(CHUNK, spare // THREADS // need))
+    return max(1, min(THREADS, spare // (need * chunk))), chunk
+
+
+def _pack_found(pool, paths, skip, mode, meter, big, problems):
+    """Find files and pack them at the same time. Yields like _in_order."""
+    jobs, chunk, total = queue.Queue(4 * THREADS), _Chunk(OTHER), 0
+
+    def send(job):
+        while True:
+            if meter.failed or meter.cancel.is_set():
+                raise Cancelled
+            with contextlib.suppress(queue.Full):
+                return jobs.put(job, timeout=0.05)
+
+    def add(part, size):
+        nonlocal chunk
+        chunk.parts.append(part)
+        chunk.size += size
+        if chunk.size >= STREAM_CHUNK:
+            send(pool.submit(_pack, chunk, mode, meter))
+            chunk = _Chunk(OTHER)
+
+    def file(path, name, st):
+        nonlocal total
+        source, start = path, 0
+        total += st.st_size
+        if st.st_size > SMALL_FILE:
+            source = _BigFile(path, name, st.st_size)
+            big.append(source)
+        while True:
+            length = st.st_size - start
+            if source is not path:
+                length = min(length, STREAM_CHUNK - chunk.size)
+            add((source, name, st, start, length), length + 512)
+            start += length
+            if start >= st.st_size:
+                break
+
+    def find():
+        try:
+            _find(paths, skip, problems, meter.cancel,
+                  lambda path, name, st: add(_header(name, 0, st.st_mtime, folder=True), 512), file)
+            chunk.parts.append(bytes(1024))      # marks the end of a tar file
+            meter.total = total                  # only now is it known
+            send(pool.submit(_pack, chunk, mode, meter))
+            send(None)
+        except Exception as e:
+            with contextlib.suppress(Cancelled):
+                send(e)
+
+    finder = threading.Thread(target=find, daemon=True)
+    finder.start()
+    try:
+        while True:
+            try:
+                job = jobs.get(timeout=0.05)
+                while isinstance(job, Future) and not wait([job], timeout=0.05).done:
+                    if meter.cancel.is_set():
+                        raise Cancelled
+                    meter.report()
+            except queue.Empty:
+                if meter.cancel.is_set():
+                    raise Cancelled from None
+                continue
+            if job is None:
+                return
+            if isinstance(job, Exception):
+                raise job
+            yield job.result()
+    finally:
+        meter.failed = True
+        finder.join()
+
+
+def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None):
+    """Compress files and folders into a new archive."""
+    mode_name, mode = mode, MODES[mode]
+    if not archive.lower().endswith(mode.extension):
+        raise ArchiveError(f"The {mode_name} mode makes {mode.extension} files, "
+                           f"so the archive name must end with that.")
+    start = time.perf_counter()
+    result = Result(archive)
+    target = _long(archive)
+    partial = target + ".partial"
+    skip = {os.path.normcase(target), os.path.normcase(partial)}
+    cancel = cancel or threading.Event()
+    if mode.stream:
+        meter, workers, big = _Meter(0, progress, cancel), min(THREADS, STREAM_THREADS), []
+        pool = ThreadPoolExecutor(workers)
+        results = _pack_found(pool, paths, skip, mode, meter, big, result.problems)
+    else:
+        folders, files = _scan(paths, skip, result.problems, cancel)
+        if not folders and not files:
+            raise ArchiveError("Nothing to compress.")
+        meter = _Meter(sum(f[2].st_size for f in files), progress, cancel)
+        workers, limit = _share_out(mode)
+        chunks, big = _plan(folders, files, limit)
+        pool = ThreadPoolExecutor(workers)
+        results = _in_order(pool, workers, lambda chunk: _pack(chunk, mode, meter), chunks, meter)
+    table = []
+    try:
+        with open(partial, "wb") as out:
+            for packed, size, tally in results:
+                out.write(packed)
+                table.append((len(packed), size))
+                result.files += tally.files
+                result.original += tally.original
+                result.problems += tally.problems
+            result.problems += [file.problem for file in big if file.problem]
+            if not mode.xz:                      # xz streams carry their own sizes
+                body = b"".join(struct.pack("<II", *row) for row in table)
+                body += struct.pack("<IBI", len(table), 0, SEEK_MAGIC)
+                out.write(struct.pack("<II", SKIP_MAGIC, len(body)) + body)
+        if mode.stream and not result.files and table[0][1] == 1024 and not result.problems:
+            raise ArchiveError("Nothing to compress.")
+        progress(meter.total, meter.total, "")
+        os.replace(partial, target)
+    finally:
+        meter.failed = True                      # stops threads that are still working
+        results.close()
+        pool.shutdown(wait=True, cancel_futures=True)
+        for file in big:
+            file.close()
+        if os.path.exists(partial):
+            os.remove(partial)
+    result.packed = os.path.getsize(target)
+    result.seconds = time.perf_counter() - start
+    return result
+
+
+def estimate(paths, report, cancel):
+    """Pack a small sample from all over the files in every mode, and work out from that how long
+    each mode takes and what it saves. Calls report(mode, seconds, percent saved) for each."""
+    start = time.perf_counter()
+    folders, files = _scan(paths, set(), [], cancel)
+    if not folders and not files:
+        raise ArchiveError("Nothing to compress.")
+    scanning = time.perf_counter() - start
+    original = sum(f[2].st_size for f in files)
+    meter = _Meter(original, _no_progress, cancel)
+    total = 1024 + 512 * len(folders) + sum(512 + (f[2].st_size + 511) // 512 * 512 for f in files)
+    count = max(8, THREADS)
+    chunks, big = _plan(folders, files, SAMPLE if total > count * SAMPLE else CHUNK)      # if small, take it all
+    count = min(len(chunks), count)
+    chosen = [chunks[(2 * i + 1) * len(chunks) // (2 * count)] for i in range(count)]
+
+    def timed(work):
+        def run(item):
+            begin = time.perf_counter()
+            return work(item), time.perf_counter() - begin
+        done = list(pool.map(run, samples))
+        return [d[0] for d in done], sum(d[1] for d in done)
+
+    pool, samples = ThreadPoolExecutor(THREADS), chosen
+    try:
+        samples, reading = timed(lambda c: (b"".join(_read_chunk(c, meter, _Tally())), c.kind))
+        size = sum(len(data) for data, _ in samples) or 1
+        for name, mode in MODES.items():
+            packed, packing = timed(lambda s: len(_compress(*s, mode, meter, 0)))
+            workers, limit = (THREADS, STREAM_CHUNK) if mode.stream else _share_out(mode)
+            jobs = math.ceil(total / limit)
+            lanes = min(workers, jobs)
+            rounds = 1 if jobs <= workers else jobs / lanes + (lanes - 1) / lanes / 2
+            seconds = STARTING + scanning + (reading + packing) / size * total / jobs * rounds
+            report(name, seconds, 100 * (1 - sum(packed) / size * total / original) if original else 0)
+    finally:
+        meter.failed = True
+        pool.shutdown(wait=True, cancel_futures=True)
+        for file in big:
+            file.close()
+    return Result("", len(files), original, seconds=time.perf_counter() - start)
+
+
+# ----------------------------------------------------------------- extracting
+
+def _read_table(f):
+    """Return [(offset, packed size, size)], or None if there is no valid table."""
+    f.seek(0, 2)
+    end = f.tell()
+    if end < 17:
+        return None
+    f.seek(end - 9)
+    count, flags, magic = struct.unpack("<IBI", f.read(9))
+    length = count * 8 + 9
+    if magic != SEEK_MAGIC or flags or length + 8 > end:
+        return None
+    f.seek(end - length - 8)
+    if struct.unpack("<II", f.read(8)) != (SKIP_MAGIC, length):
+        return None
+    rows, offset = [], 0
+    for packed, size in struct.iter_unpack("<II", f.read(count * 8)):
+        if size > MAX_FRAME:
+            return None
+        rows.append((offset, packed, size))
+        offset += packed
+    return rows if offset == end - length - 8 else None
+
+
+def _varint(data, at):
+    value = shift = 0
+    while shift < 63:
+        byte = data[at]
+        value |= (byte & 127) << shift
+        at, shift = at + 1, shift + 7
+        if byte < 128:
+            return value, at
+    raise ValueError
+
+
+def _read_xz_table(f):
+    """Like _read_table, for .xz: walk the stream footers from the end backwards."""
+    f.seek(0, 2)
+    end, rows = f.tell(), []
+    try:
+        while end:
+            if end < 32:
+                return None
+            f.seek(end - 12)
+            crc, back, flags, magic = struct.unpack("<II2s2s", f.read(12))
+            index_size = (back + 1) * 4
+            if magic != b"YZ" or crc != zlib.crc32(struct.pack("<I", back) + flags) \
+                    or index_size > min(end - 24, 64 * MB):
+                return None
+            f.seek(end - 12 - index_size)
+            index = f.read(index_size)
+            if index[0] or zlib.crc32(index[:-4]) != struct.unpack("<I", index[-4:])[0]:
+                return None
+            count, at = _varint(index, 1)
+            packed, size = 24 + index_size, 0
+            for _ in range(count):
+                block, at = _varint(index, at)
+                plain, at = _varint(index, at)
+                packed, size = packed + (block + 3) // 4 * 4, size + plain
+            if packed > end or size > MAX_FRAME:
+                return None
+            end -= packed
+            rows.append((end, packed, size))
+    except (ValueError, IndexError):
+        return None
+    return rows[::-1] or None
+
+
+def _decompress_chunk(packed, size):
+    d = lzma.LZMADecompressor(lzma.FORMAT_XZ) if packed[:6] == b"\xfd7zXZ\0" else zstd.ZstdDecompressor()
+    data = d.decompress(packed, size + 1)
+    if len(data) != size or not d.eof:
+        raise ArchiveError("The archive is damaged.")
+    return data
+
+
+class _Unpacker:
+    """Forward-only file that decompresses the chunks of a .tar.zst or .tar.xz in parallel."""
+
+    def __init__(self, f, rows, cancel):
+        self.f, self.rows, self.cancel = f, iter(rows), cancel
+        self.report, self.total = lambda: None, sum(r[2] for r in rows)
+        biggest = max(r[2] for r in rows) or 1
+        self.workers = max(1, min(THREADS, _free_memory() // 2 // (2 * biggest)))
+        self.pool = ThreadPoolExecutor(self.workers)
+        self.pending = deque()
+        self.view, self.at, self.pos = memoryview(b""), 0, 0
+
+    def _more(self):
+        block = b""
+        while not block:
+            if self.cancel.is_set():
+                raise Cancelled
+            self.report()
+            while len(self.pending) <= self.workers and (row := next(self.rows, None)):
+                offset, packed, size = row
+                self.f.seek(offset)
+                self.pending.append(self.pool.submit(_decompress_chunk, self.f.read(packed), size))
+            if not self.pending:
+                return False
+            block = self.pending.popleft().result()
+        self.view, self.at = memoryview(block), 0
+        return True
+
+    def pieces(self, n):
+        while n:
+            if self.at == len(self.view) and not self._more():
+                return
+            piece = self.view[self.at:self.at + n]
+            self.at += len(piece)
+            self.pos += len(piece)
+            n -= len(piece)
+            yield piece
+
+    def read(self, n):
+        return b"".join(self.pieces(n))
+
+    def peek(self):
+        """The next 512 bytes without moving on, or fewer at the end of a chunk."""
+        if self.at == len(self.view):
+            self._more()
+        return bytes(self.view[self.at:self.at + 512])
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, pos):
+        if pos < self.pos:
+            raise ArchiveError("The archive is damaged.")
+        for _ in self.pieces(pos - self.pos):
+            pass
+
+    def finish(self):
+        for _ in self.pieces(1 << 62):           # check the remaining chunks too
+            pass
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _unsafe(part):
+    # ":" is checked separately: isreserved() ignores drive prefixes such as "C:".
+    return part == ".." or os.name == "nt" and (":" in part or os.path.isreserved(part))
+
+
+def _safe_path(root, name):
+    """Turn an archive name into a path that cannot leave `root`, or None."""
+    parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
+    return None if any(map(_unsafe, parts)) else os.path.join(root, *parts)
+
+
+if os.name == "nt":
+    import msvcrt
+    _SetFileTime = ctypes.WinDLL("kernel32").SetFileTime
+    _SetFileTime.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                             ctypes.POINTER(ctypes.c_uint64)]
+
+    def _set_date(fd, mtime):
+        """Through the open file, because os.utime() would open it a second time."""
+        ticks = ctypes.c_uint64(max(0, int((mtime + 11644473600) * 10 ** 7)))
+        _SetFileTime(msvcrt.get_osfhandle(fd), None, None, ctypes.byref(ticks))
+else:
+    def _set_date(fd, mtime):
+        os.utime(fd, (mtime, mtime))
+
+
+def _save(name, path, size, mtime, pieces):
+    """Create one file. Returns (name, size, error or None)."""
+    written, complete = 0, False
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | BINARY)     # never overwrites
+        try:
+            for piece in pieces:
+                view = memoryview(piece)
+                while view:
+                    n = os.write(fd, view)
+                    written += n
+                    view = view[n:]
+            if size is not None:
+                _check_size(written, size)
+            _set_date(fd, mtime)
+            complete = True
+        finally:
+            os.close(fd)
+            if not complete:                     # half a file could be mistaken for a whole one
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+    except OSError as e:
+        return name, size, e
+    return name, written, None
+
+
+class _Writer:
+    """Creates files. Small ones are handed to other threads in batches."""
+
+    def __init__(self, root, result):
+        self.root, self.result = root, result
+        self.pool = ThreadPoolExecutor(IO_THREADS)
+        self.batch, self.batch_size, self.pending = [], 0, deque()
+        self.folders, self.times = {"": root}, []
+
+    def folder(self, name):
+        """The path for a folder, which is created. None if the name isn't safe."""
+        if name not in self.folders:
+            path = _safe_path(self.root, name)
+            if path:
+                os.makedirs(path, exist_ok=True)
+            self.folders[name] = path
+        return self.folders[name]
+
+    def add_folder(self, name, mtime):
+        try:
+            path = self.folder(name.replace("\\", "/").rstrip("/"))
+        except OSError as e:
+            return self.problem(name, e.strerror)
+        if path is None:
+            return self.problem(name, "unsafe name skipped")
+        self.times.append((path, mtime))
+
+    def add_file(self, name, size, mtime, pieces, later=False):
+        """`size` can be None if it isn't known. `later` means that another thread can read
+        `pieces`, whenever it gets to it."""
+        folder, _, leaf = name.replace("\\", "/").rpartition("/")
+        try:
+            folder = None if leaf in ("", ".") or _unsafe(leaf) else self.folder(folder)
+        except OSError as e:
+            return self.problem(name, e.strerror)
+        if folder is None:
+            return self.problem(name, "unsafe name skipped")
+        path = os.path.join(folder, leaf)
+        if not later:
+            if size is None or size > SMALL_FILE:
+                return self._done(*_save(name, path, size, mtime, pieces))
+            pieces = list(pieces)
+            _check_size(sum(map(len, pieces)), size)
+        self.batch.append((name, path, size, mtime, pieces))
+        self.batch_size += size
+        if len(self.batch) >= 32 or self.batch_size >= 4 * MB:
+            self._flush()
+
+    def add_copy(self, name, original, mtime):
+        """A "hard link": the archive says it is the same as a file that came earlier."""
+        self._finish_files()
+        try:
+            with open(_safe_path(self.root, original) or "", "rb") as f:
+                self.add_file(name, os.fstat(f.fileno()).st_size, mtime, iter(lambda: f.read(MB), b""))
+        except OSError:
+            self.problem(name, f"skipped, as it is a copy of {original}, which isn't there")
+
+    def _flush(self):
+        self.pending.append(self.pool.submit(lambda batch: [_save(*job) for job in batch], self.batch))
+        self.batch, self.batch_size = [], 0
+        while len(self.pending) > 2 * IO_THREADS:
+            self._collect()
+
+    def _collect(self):
+        for saved in self.pending.popleft().result():
+            self._done(*saved)
+
+    def _done(self, name, size, error):
+        if error:
+            if error.errno == 28:
+                raise ArchiveError("The disk is full.") from error
+            return self.problem(name, error.strerror or str(error))
+        self.result.files += 1
+        self.result.original += size
+
+    def problem(self, name, why):
+        self.result.problems.append(f"{name}: {why}")
+
+    def _finish_files(self, report=lambda: None):
+        self._flush()
+        while self.pending:
+            report()
+            self._collect()
+
+    def finish(self, report=lambda: None):
+        self._finish_files(report)
+        for path, mtime in reversed(self.times):
+            try:
+                os.utime(path, (mtime, mtime))
+            except (OSError, OverflowError, ValueError):
+                pass
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+
+class _Checker:
+    """Stands in for _Writer when only testing: reads everything, writes nothing."""
+
+    def __init__(self, result):
+        self.result = result
+
+    def add_folder(self, name, mtime):
+        pass
+
+    def add_file(self, name, size, mtime, pieces, later=False):
+        total = sum(len(p) for p in pieces)
+        if size is not None:
+            _check_size(total, size)
+        self.result.files += 1
+        self.result.original += total
+
+    def add_copy(self, name, original, mtime):
+        self.result.files += 1
+
+    def problem(self, name, why):
+        self.result.problems.append(f"{name}: {why}")
+
+    def finish(self, report=None):
+        pass
+
+    close = finish
+
+
+def _check_size(got, expected):
+    if got != expected:
+        raise ArchiveError("The archive is damaged or incomplete.")
+
+
+def _file_pieces(f, cancel, report):
+    try:
+        while data := f.read(MB):
+            if cancel.is_set():
+                raise Cancelled
+            report(len(data))
+            yield data
+    except OSError as e:
+        if e.errno:
+            raise
+        raise ArchiveError("The archive is damaged.") from e      # gzip and bz2 say it this way
+
+
+def _quick_header(block):
+    """Read an ordinary tar header. None if it is anything else, which tarfile can sort out."""
+    kind = block[156:157]
+    if kind not in (b"0", b"5") or block[257:263] != b"ustar\0":
+        return None
+    try:
+        if int(block[148:154], 8) != sum(block[:148]) + 256 + sum(block[156:]):
+            return None
+        leaf, prefix = (field.split(b"\0", 1)[0] for field in (block[:100], block[345:500]))
+        info = tarfile.TarInfo((prefix + b"/" + leaf if prefix else leaf).decode("ascii"))
+        info.type, info.size, info.mtime = kind, int(block[124:135], 8), int(block[136:147], 8)
+    except ValueError:
+        return None
+    return None if kind == b"5" and info.size else info
+
+
+def _members(tar, reader):
+    """Go through `tar` like tarfile does, but much faster for ordinary entries."""
+    m = tar.next() if tar.firstmember else None
+    end = tar.offset
+    while m:
+        yield m
+        reader.seek(end)
+        m = None if tar.pax_headers else _quick_header(reader.peek())
+        if m:
+            reader.seek(end + 512)
+            end += 512 + (m.size + 511) // 512 * 512
+        else:
+            tar.offset = end
+            m = tar.next()
+            end = tar.offset
+
+
+def _walk_tar(tar, writer, progress, total, done, cancel, reader=None):
+    """`reader` is the _Unpacker that `tar` reads from, if there is one."""
+    name = ""
+
+    def report(_=0):
+        progress(min(done(), total), total, name)
+
+    if reader:
+        reader.report = report
+    for m in _members(tar, reader) if reader else tar:
+        name = m.name
+        if cancel.is_set():
+            raise Cancelled
+        if m.isdir():
+            writer.add_folder(m.name, m.mtime)
+        elif m.isreg() and not m.issparse():
+            pieces = reader.pieces(m.size) if reader else _file_pieces(tar.extractfile(m), cancel, report)
+            writer.add_file(m.name, m.size, m.mtime, pieces)
+        elif m.islnk():
+            writer.add_copy(m.name, m.linkname, m.mtime)
+        else:
+            writer.problem(m.name, "link or special file skipped")
+        report()
+    if reader:
+        reader.finish()
+    writer.finish(report)
+
+
+def _walk_zip(z, writer, progress, cancel):
+    items = z.infolist()
+    meter = _Meter(sum(i.file_size for i in items), progress, cancel)
+
+    def unzip(item):
+        meter.name = item.filename
+        with z.open(item) as f:
+            yield from _file_pieces(f, cancel, meter.tick)
+
+    for i in items:
+        if i.flag_bits & 1:
+            raise ArchiveError(LOCKED)
+    try:
+        for i in items:
+            meter.tick(0)                        # notices Cancel
+            try:
+                mtime = time.mktime(i.date_time + (0, 0, -1))
+            except (ValueError, OverflowError):
+                mtime = 0
+            if i.is_dir():
+                writer.add_folder(i.filename, mtime)
+            else:
+                writer.add_file(i.filename, i.file_size, mtime, unzip(i), later=True)
+            meter.report()
+        writer.finish(meter.report)
+    finally:
+        meter.failed = True                      # stops threads that are still working
+
+
+def _volumes(archive):
+    """All parts of a split RAR archive, or just the archive itself."""
+    folder, name = os.path.split(os.path.abspath(archive))
+    split = re.fullmatch(r"(.+)\.part\d+\.rar", name, re.I)
+    if split:                                    # name.part1.rar, name.part2.rar ...
+        pattern = re.compile(re.escape(split[1]) + r"\.part(\d+)\.rar", re.I)
+        parts = {int(m[1]): n for n in os.listdir(folder) if (m := pattern.fullmatch(n))}
+        for number in range(1, max(parts)):
+            if number not in parts:
+                raise ArchiveError(f"Part {number} of this split archive is missing. "
+                                   "All parts need to be in the same folder.")
+        names = [parts[number] for number in sorted(parts)]
+    else:                                        # name.rar, name.r00, name.r01 ...
+        pattern = re.compile(re.escape(os.path.splitext(name)[0]) + r"\.[r-z]\d\d", re.I)
+        names = [name] + sorted(filter(pattern.fullmatch, os.listdir(folder)), key=str.lower)
+    return [_long(os.path.join(folder, n)) for n in names]
+
+
+def _windows_library():
+    """libarchive, which is part of Windows 10 and 11.
+
+    Windows' tar.exe is made with it too, but that crashes on names in other alphabets.
+    """
+    lib = ctypes.CDLL(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "archiveint.dll"))
+    pointer, text, small, big = ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_int64
+    for name, gives, *takes in (
+            ("read_new", pointer),
+            ("read_support_format_rar", small, pointer),
+            ("read_support_format_rar5", small, pointer),
+            ("read_support_format_7zip", small, pointer),
+            ("read_support_format_iso9660", small, pointer),
+            ("read_support_format_cab", small, pointer),
+            ("read_open_filenames_w", small, pointer, ctypes.POINTER(text), ctypes.c_size_t),
+            ("read_next_header", small, pointer, ctypes.POINTER(pointer)),
+            ("read_data", big, pointer, pointer, ctypes.c_size_t),
+            ("read_free", small, pointer),
+            ("filter_bytes", big, pointer, small),
+            ("error_string", ctypes.c_char_p, pointer),
+            ("entry_pathname_w", text, pointer),
+            ("entry_hardlink_w", text, pointer),
+            ("entry_filetype", ctypes.c_ushort, pointer),
+            ("entry_size", big, pointer),
+            ("entry_size_is_set", small, pointer),
+            ("entry_mtime", big, pointer),
+            ("entry_is_encrypted", small, pointer)):
+        function = getattr(lib, "archive_" + name)
+        function.restype, function.argtypes = gives, takes
+    return lib
+
+
+def _walk_windows(paths, writer, progress, cancel):
+    """RAR, 7z, ISO and CAB. `paths` are the parts if it is a split archive."""
+    lib, buffer, entry = _windows_library(), ctypes.create_string_buffer(MB), ctypes.c_void_p()
+    a, total, name = lib.archive_read_new(), sum(map(os.path.getsize, paths)), ""
+
+    def check(code):
+        if cancel.is_set():
+            raise Cancelled
+        if code < 0:
+            why = (lib.archive_error_string(a) or b"").decode("utf-8", "replace").lower()
+            if "crypt" in why:
+                raise ArchiveError(LOCKED)
+            if "support" in why:
+                raise Unsupported("The archive is damaged, or uses a feature FastZip can't open.")
+            raise ArchiveError("The archive is damaged or incomplete.")
+        progress(min(lib.archive_filter_bytes(a, -1), total), total, name)
+        return code
+
+    def pieces():
+        while size := check(lib.archive_read_data(a, buffer, MB)):
+            yield ctypes.string_at(buffer, size)
+
+    try:
+        for kind in ("rar", "rar5", "7zip", "iso9660", "cab"):
+            getattr(lib, "archive_read_support_format_" + kind)(a)
+        check(lib.archive_read_open_filenames_w(a, (ctypes.c_wchar_p * (len(paths) + 1))(*paths), MB))
+        # 1 is the end. -10 (try again) and -20 (a warning, mostly about names) are no problem.
+        while (code := lib.archive_read_next_header(a, ctypes.byref(entry))) != 1:
+            if code == -10:
+                continue
+            check(0 if code == -20 else code)
+            name, mtime = lib.archive_entry_pathname_w(entry) or "", lib.archive_entry_mtime(entry)
+            kind = lib.archive_entry_filetype(entry)
+            if lib.archive_entry_is_encrypted(entry):
+                raise ArchiveError(LOCKED)
+            if kind == 0o040000:
+                writer.add_folder(name, mtime)
+            elif original := lib.archive_entry_hardlink_w(entry):
+                writer.add_copy(name, original, mtime)
+            elif kind == 0o100000:
+                size = lib.archive_entry_size(entry) if lib.archive_entry_size_is_set(entry) else None
+                # Asking for the contents of an empty file would fail in a "solid" RAR.
+                data = pieces() if size != 0 else iter(())
+                first = next(data, b"")
+                if size is None and not first:   # a RAR option to store identical files only once
+                    if os.path.exists(UNRAR):
+                        raise Unsupported
+                    writer.problem(name, "skipped, as it only refers to an identical file")
+                else:
+                    writer.add_file(name, size, mtime, itertools.chain((first,), data))
+            else:
+                writer.problem(name, "link or special file skipped")
+        writer.finish()
+    finally:
+        lib.archive_read_free(a)
+
+
+def _walk_unrar(archive, parts, writer, result, progress, cancel):
+    """Leave a RAR to the unpacker of WinRAR. For those that the library in Windows can't read,
+    mostly because they were made with a dictionary of more than 64 MB."""
+    writing, total = isinstance(writer, _Writer), sum(map(os.path.getsize, parts))
+    result.files = result.original = 0
+    result.problems.clear()
+    if writing:                                  # start over in the folder we just made
+        writer._finish_files()
+        shutil.rmtree(writer.root)
+        os.mkdir(writer.root)
+    first = os.path.join(os.path.dirname(os.path.abspath(archive)), os.path.basename(parts[0]))
+    process = subprocess.Popen(
+        [UNRAR, *(("x", "-op" + result.path) if writing else ("t",)), "-cfg-", "-y", "-p-", "-o-", "-idcd",
+         "--", first],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    tail = b""
+    try:
+        while text := process.stdout.read1(65536):
+            if cancel.is_set():
+                raise Cancelled
+            tail = (tail + text)[-100:]
+            if percent := re.findall(rb"(\d+)%", tail):
+                progress(int(percent[-1]) * total // 100, total, os.path.basename(archive))
+        code = process.wait()
+    finally:
+        stopped = process.poll() is None
+        process.kill()
+        process.wait()
+        process.stdout.close()
+        found = [os.path.join(d, f) for d, _, names in os.walk(writer.root) for f in names] if writing else []
+        if stopped and found:                    # the newest file is only half there
+            os.remove(max(found, key=lambda path: os.stat(path).st_birthtime))
+    if code not in (0, 1):
+        raise ArchiveError(LOCKED if code == 11 else
+                           "The files can't be saved. The disk may be full." if code in (5, 9) else
+                           "There isn't enough free memory." if code == 8 else
+                           "The archive is damaged or incomplete.")
+    if code == 1:
+        result.problems.append("WinRAR's unpacker gave a warning, so check that everything is there")
+    result.files, result.original = len(found), sum(map(os.path.getsize, found))      # 0 if only testing
+
+
+def _process(archive, writer, result, progress, cancel):
+    """Hand everything in the archive to `writer`. What type it is depends on what's in it."""
+    reader = None
+    try:
+        with open(_long(archive), "rb") as f:
+            info = os.fstat(f.fileno())
+            result.packed, start = info.st_size, f.read(64 * 1024)
+            # Discs of a newer kind (UDF) say so in one of the first sectors. libarchive can't read
+            # those, and would only show the older list of files that some have as well.
+            if any(start[at:at + 4] == b"NSR0" for at in range(32769, len(start), 2048)):
+                raise ArchiveError("FastZip can't open this kind of disc image. "
+                                   "Double-click it, and Windows opens it as a drive.")
+            if any(start[at:at + len(magic)] == magic for at, magic in VIA_WINDOWS):
+                parts = _volumes(archive)
+                try:
+                    return _walk_windows(parts, writer, progress, cancel)
+                except Unsupported:
+                    if not start.startswith(b"Rar!") or not os.path.exists(UNRAR):
+                        raise
+                return _walk_unrar(archive, parts, writer, result, progress, cancel)
+            unpack = next((u for magic, u in SINGLE if start.startswith(magic)), None)
+            # is_zipfile() looks at the end, so it also likes a tar that has a zip as its last file.
+            if not unpack and start[257:262] != b"ustar" and zipfile.is_zipfile(f):
+                f.seek(0)
+                with zipfile.ZipFile(f) as z:
+                    return _walk_zip(z, writer, progress, cancel)
+            rows = unpack and (_read_table(f) or _read_xz_table(f))
+            f.seek(0)
+            if rows:
+                reader = _Unpacker(f, rows, cancel)
+            try:
+                tar = tarfile.open(fileobj=reader or f, mode="r:" if rows else "r:*")
+            except tarfile.ReadError:
+                if not unpack:
+                    raise
+                name = os.path.splitext(os.path.basename(archive))[0]
+                f.seek(0)
+                with unpack(f) as data:
+                    writer.add_file(name, None, info.st_mtime, _file_pieces(
+                        data, cancel, lambda _: progress(f.tell(), info.st_size, name)))
+                return writer.finish()
+            with tar:
+                _walk_tar(tar, writer, progress, reader.total if reader else info.st_size,
+                          (reader or f).tell, cancel, reader)
+    except (tarfile.TarError, zipfile.BadZipFile, gzip.BadGzipFile, zstd.ZstdError, lzma.LZMAError,
+            zlib.error, EOFError, NotImplementedError) as e:
+        raise ArchiveError("Can't read this file. It is damaged, or not a type FastZip opens.") from e
+    finally:
+        writer.close()
+        if reader:
+            reader.close()
+
+
+def _new_folder(parent, archive):
+    name = os.path.basename(archive)
+    for ext in sorted(ARCHIVE_TYPES, key=len, reverse=True):
+        if name.lower().endswith(ext):
+            name = re.sub(r"\.part\d+$", "", name[:-len(ext)], flags=re.I)
+            break
+    else:
+        name = os.path.splitext(name)[0]
+    base = os.path.join(os.path.abspath(parent), name.rstrip(". ") or "extracted")
+    os.makedirs(_long(parent), exist_ok=True)
+    path, n = base, 2
+    while True:
+        try:
+            os.mkdir(_long(path))
+            return path
+        except FileExistsError:
+            path, n = f"{base} ({n})", n + 1
+
+
+def extract(archive, parent, progress=_no_progress, cancel=None):
+    """Unpack into a brand-new folder inside `parent`, so nothing is overwritten."""
+    start = time.perf_counter()
+    if not os.path.isfile(_long(archive)):
+        raise ArchiveError(f"Not found: {archive}")
+    result = Result(_new_folder(parent, archive))
+    try:
+        _process(archive, _Writer(_long(result.path), result), result, progress,
+                 cancel or threading.Event())
+    except BaseException:
+        for folder, _, _ in os.walk(_long(result.path), topdown=False):
+            try:
+                os.rmdir(folder)             # only succeeds if nothing was unpacked there
+            except OSError:
+                pass
+        raise
+    result.seconds = time.perf_counter() - start
+    return result
+
+
+def test(archive, progress=_no_progress, cancel=None):
+    """Read the whole archive and verify its checksums without writing files."""
+    start = time.perf_counter()
+    result = Result(archive)
+    _process(archive, _Checker(result), result, progress, cancel or threading.Event())
+    result.seconds = time.perf_counter() - start
+    return result
+
+
+# --------------------------------------------------------------- command line
+
+def size_text(n):
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def serve():
+    """Run one job for the FastZip window.
+
+    Reads one line of JSON from stdin, then writes JSON lines to stdout. Anything
+    more on stdin, or stdin closing because the window is gone, cancels the job.
+    """
+    request = b""
+    while not request.endswith(b"\n"):
+        part = os.read(0, 65536)
+        if not part:
+            return
+        request += part
+    job, cancel, last = json.loads(request), threading.Event(), 0.0
+
+    def watch():
+        try:
+            os.read(0, 1)
+        except OSError:
+            pass
+        cancel.set()
+
+    def clean(text):
+        return str(text).encode("utf-8", "replace").decode()
+
+    def send(**message):
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+    def progress(done, total, name):
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= 0.05:
+            last = now
+            send(type="progress", done=done, total=total, name=clean(name))
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        if job["action"] == "create":
+            r = create(job["paths"], job["archive"], job["mode"], progress, cancel)
+        elif job["action"] == "estimate":
+            r = estimate(job["paths"], lambda mode, seconds, saved: send(
+                type="estimate", mode=mode, seconds=seconds, saved=saved), cancel)
+        elif job["action"] == "extract":
+            r = extract(job["archive"], job["folder"], progress, cancel)
+        else:
+            r = test(job["archive"], progress, cancel)
+        send(type="done", path=clean(r.path), files=r.files, original=r.original, packed=r.packed,
+             seconds=r.seconds, problems=[clean(p) for p in r.problems])
+    except Cancelled:
+        send(type="cancelled")
+    except MemoryError:
+        send(type="error", message="There isn't enough free memory. Close some programs or use Instant.")
+    except Exception as e:
+        full = isinstance(e, OSError) and e.errno == 28
+        send(type="error", message="The disk is full." if full else clean(e) or type(e).__name__)
+
+
+def main():
+    if sys.argv[1:] == ["serve"]:
+        return serve()
+    ap = argparse.ArgumentParser(prog="fastzip", description="Fast multi-threaded archiver")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("c", help="compress")
+    c.add_argument("archive")
+    c.add_argument("paths", nargs="+")
+    c.add_argument("--mode", choices=MODES, default="balanced")
+    c.add_argument("--overwrite", action="store_true")
+    x = sub.add_parser("x", help="extract into a new folder")
+    x.add_argument("archive")
+    x.add_argument("-d", "--dest", default=".")
+    t = sub.add_parser("t", help="test an archive")
+    t.add_argument("archive")
+    a = ap.parse_args()
+    sys.stdout.reconfigure(errors="replace")     # names the console can't show
+    try:
+        if a.cmd == "c":
+            if os.path.exists(a.archive) and not a.overwrite:
+                raise ArchiveError(f"{a.archive} already exists (use --overwrite).")
+            r = create(a.paths, a.archive, a.mode)
+        elif a.cmd == "x":
+            r = extract(a.archive, a.dest)
+        else:
+            r = test(a.archive)
+    except (ArchiveError, OSError) as e:
+        sys.exit(f"Error: {e}")
+    print(f"{r.files} files, {size_text(r.original)} original, {size_text(r.packed)} packed, "
+          f"{r.seconds:.2f}s -> {r.path}")
+    for p in r.problems:
+        print("  problem:", p)
+    sys.exit(1 if r.problems else 0)
+
+
+if __name__ == "__main__":
+    main()

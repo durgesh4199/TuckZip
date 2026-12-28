@@ -1,0 +1,495 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
+using System.Windows.Shell;
+using Microsoft.Win32;
+using Path = System.IO.Path;
+
+namespace FastZip;
+
+public partial class MainWindow : Window
+{
+    static readonly string[] ArchiveTypes =
+        [".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".iso", ".cab"];
+
+    readonly ObservableCollection<Item> items = [];
+    string? archive, folder, output;
+    CancellationTokenSource? job;
+    CancellationTokenSource? estimating;
+    bool estimated;                                     // for what is in the list now
+    readonly string[] hints;                            // shown under the levels while the list is empty
+    bool closing;
+
+    // Progress of the current job.
+    string verb = "";
+    readonly Stopwatch clock = new();
+    double lastTime, speed;
+    long lastDone;
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    static bool Animate => SystemParameters.ClientAreaAnimation;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        hints = [.. LevelButtons.Select(b => (string)b.Tag)];
+        var version = Assembly.GetExecutingAssembly().GetName().Version!;
+        VersionText.Text = $"v{version.Major}.{version.Minor}";
+        List.ItemsSource = items;
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height - 16);
+        SourceInitialized += (_, _) =>
+        {
+            int on = 1, border = 0x00473B31;            // dark frame, #313B47 outline
+            var handle = new WindowInteropHelper(this).Handle;
+            DwmSetWindowAttribute(handle, 20, ref on, 4);
+            DwmSetWindowAttribute(handle, 34, ref border, 4);
+        };
+    }
+
+    // ------------------------------------------------------------ opening files
+
+    /// Handles command line arguments, ours or those of a second FastZip.
+    internal void Open(string[] args)
+    {
+        var compress = args.Contains("--compress");
+        var extract = args.Contains("--extract");
+        var paths = args.Where(a => a is not ("--compress" or "--extract")).ToArray();
+        if (paths.Length == 0) return;
+        if (extract || !compress && paths.Length == 1 && IsArchive(paths[0])) SetArchive(paths[0]);
+        else Add(paths);
+    }
+
+    internal void ComeToFront()
+    {
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    static bool IsArchive(string path) =>
+        File.Exists(path) && ArchiveTypes.Any(t => path.EndsWith(t, StringComparison.OrdinalIgnoreCase));
+
+    void Add(IEnumerable<string> paths)
+    {
+        CompressTab.IsChecked = true;
+        foreach (var path in paths)
+        {
+            var full = Path.GetFullPath(path);
+            if (Path.GetPathRoot(full) != full) full = full.TrimEnd('\\');
+            if ((File.Exists(full) || Directory.Exists(full))
+                && !items.Any(i => i.FullPath.Equals(full, StringComparison.OrdinalIgnoreCase)))
+                items.Add(new Item(full));
+        }
+        if (job == null && items.Count > 0) ShowIdle();
+        Refresh();
+        Estimate();
+    }
+
+    void Remove(IEnumerable<Item> gone)
+    {
+        foreach (var item in gone.ToList())
+        {
+            item.StopCounting();
+            items.Remove(item);
+        }
+        Refresh();
+        Estimate();
+    }
+
+    void SetArchive(string path)
+    {
+        ExtractTab.IsChecked = true;
+        if (job != null) return;
+        if (!IsArchive(path))
+        {
+            var type = Directory.Exists(path) ? "folders" : Path.GetExtension(path) is { Length: > 0 } x ? x + " files" : "this file";
+            ShowEnd(false, $"FastZip can't extract {type}",
+                "It opens ZIP, RAR, 7Z, TAR, ZST, XZ, GZ, BZ2, ISO and CAB files.");
+            return;
+        }
+        archive = path;
+        ArchiveIcon.Text = "\uF012";
+        ArchiveName.Text = Path.GetFileName(path);
+        ArchiveName.ToolTip = path;
+        ArchiveInfo.Text = Format.Size(new FileInfo(path).Length);
+        ShowIdle();
+        Refresh();
+    }
+
+    // ---------------------------------------------------------- buttons and drops
+
+    void OnAddFiles(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Title = "Add files", Multiselect = true };
+        if (dialog.ShowDialog(this) == true) Add(dialog.FileNames);
+    }
+
+    void OnAddFolder(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog { Title = "Add folder", Multiselect = true };
+        if (dialog.ShowDialog(this) == true) Add(dialog.FolderNames);
+    }
+
+    void OnRemoveOne(object sender, RoutedEventArgs e) => Remove([(Item)((FrameworkElement)sender).DataContext]);
+    void OnRemoveSelected(object sender, RoutedEventArgs e) => Remove(List.SelectedItems.Cast<Item>());
+    void OnSelection(object sender, SelectionChangedEventArgs e) => Refresh();
+
+    void OnListKey(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Delete && job == null) Remove(List.SelectedItems.Cast<Item>());
+    }
+
+    void OnPickArchive(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Choose an archive",
+            Filter = $"Archives|{string.Join(';', ArchiveTypes.Select(t => "*" + t))}|All files|*.*",
+        };
+        if (dialog.ShowDialog(this) == true) SetArchive(dialog.FileName);
+    }
+
+    void OnPickFolder(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog { Title = "Extract to" };
+        if (dialog.ShowDialog(this) != true) return;
+        folder = dialog.FolderName;
+        Refresh();
+    }
+
+    void OnDrag(object sender, DragEventArgs e)
+    {
+        var ok = job == null && e.Data.GetDataPresent(DataFormats.FileDrop);
+        e.Effects = ok ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+        HighlightDrop(ok);
+    }
+
+    void OnDragLeave(object sender, DragEventArgs e) => HighlightDrop(false);
+
+    void OnDrop(object sender, DragEventArgs e)
+    {
+        HighlightDrop(false);
+        if (job != null || e.Data.GetData(DataFormats.FileDrop) is not string[] { Length: > 0 } paths) return;
+        if (ExtractTab.IsChecked == true) SetArchive(paths[0]);
+        else Add(paths);
+    }
+
+    void HighlightDrop(bool on)
+    {
+        foreach (var line in new[] { DropLine, ArchiveDropLine })
+        {
+            line.Stroke = on ? (Brush)FindResource("Accent") : new SolidColorBrush(Color.FromArgb(0x59, 255, 255, 255));
+            line.Fill = on ? new SolidColorBrush(Color.FromArgb(0x1C, 0x46, 0xC2, 0xF5)) : null;
+        }
+    }
+
+    void OnTab(object sender, RoutedEventArgs e)
+    {
+        if (ExtractPage == null) return;                // still loading
+        var compress = CompressTab.IsChecked == true;
+        CompressPage.Visibility = compress ? Visibility.Visible : Visibility.Collapsed;
+        ExtractPage.Visibility = compress ? Visibility.Collapsed : Visibility.Visible;
+        if (job == null) ShowIdle();
+    }
+
+    void Refresh()
+    {
+        var idle = job == null;
+        EmptyHint.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ListArea.Visibility = items.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        AddButtons.IsEnabled = Levels.IsEnabled = BrowseButton.IsEnabled = FolderButton.IsEnabled = idle;
+        RemoveButton.IsEnabled = List.SelectedItems.Count > 0;
+        CompressButton.IsEnabled = idle && items.Count > 0;
+        ExtractButton.IsEnabled = TestButton.IsEnabled = idle && archive != null;
+        var target = folder ?? Path.GetDirectoryName(archive);
+        FolderText.Text = target ?? "Same folder as the archive";
+        FolderText.ToolTip = target;
+    }
+
+    // ------------------------------------------------------------------- jobs
+
+    async void OnCompress(object sender, RoutedEventArgs e)
+    {
+        var mode = LevelButtons.First(b => b.IsChecked == true).Name.ToLowerInvariant();
+        var type = mode == "maximum" ? ".tar.xz" : ".tar.zst";
+        var first = items[0];
+        var name = first.IsFolder ? Path.GetFileName(first.FullPath) : Path.GetFileNameWithoutExtension(first.FullPath);
+        var dialog = new SaveFileDialog
+        {
+            Title = "Save archive as", Filter = $"Archive (*{type})|*{type}", OverwritePrompt = false, AddExtension = false,
+            FileName = (name is "" or null ? "archive" : name) + type,
+            InitialDirectory = Path.GetDirectoryName(first.FullPath) ?? "",
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        var target = dialog.FileName.EndsWith(type, StringComparison.OrdinalIgnoreCase) ? dialog.FileName : dialog.FileName + type;
+        if (File.Exists(target) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        var paths = items.Select(i => i.FullPath).ToArray();
+        await Run("Compressing", new { action = "create", paths, archive = target, mode }, r =>
+        {
+            var saved = r.Original > 0 ? 100 * (1 - (double)r.Packed / r.Original) : 0;
+            output = r.Path;
+            return ($"{Format.Size(r.Original)} is now {Format.Size(r.Packed)}"
+                + (saved >= 0.5 ? $"  •  {saved:0}% smaller" : "  •  already compressed, no space saved"),
+                $"Took {Seconds(r.Seconds)}. Saved as {r.Path}");
+        });
+    }
+
+    async void OnExtract(object sender, RoutedEventArgs e)
+    {
+        var target = folder ?? Path.GetDirectoryName(archive!)!;
+        await Run("Extracting", new { action = "extract", archive, folder = target }, r =>
+        {
+            output = r.Path;
+            return ($"Extracted {r.Files:N0} {(r.Files == 1 ? "file" : "files")}  •  {Format.Size(r.Original)}",
+                $"Took {Seconds(r.Seconds)}. Saved in {r.Path}");
+        });
+    }
+
+    async void OnTest(object sender, RoutedEventArgs e) =>
+        await Run("Checking", new { action = "test", archive }, r => ("No damage found",
+            r.Files > 0 ? $"All {r.Files:N0} files can be read." : "Everything in it can be read."));
+
+    static string Seconds(double s) => s < 60 ? $"{s:0.0} seconds" : $"{Format.Time(s)} minutes";
+
+    // -------------------------------------------------------------- estimates
+
+    RadioButton[] LevelButtons => [Instant, Turbo, Balanced, Maximum];
+
+    /// Shows under each level how long it would take and what it would save.
+    async void Estimate()
+    {
+        estimating?.Cancel();
+        estimated = false;
+        var buttons = LevelButtons;
+        for (var i = 0; i < buttons.Length; i++) buttons[i].Tag = items.Count == 0 ? hints[i] : "Estimating...";
+        if (items.Count == 0 || job != null) return;    // Run starts it again when it is done
+        var mine = estimating = new();
+        try
+        {
+            await Task.Delay(300, mine.Token);          // more may be added right after this
+            var paths = items.Select(i => i.FullPath).ToArray();
+            await Engine.Run(new { action = "estimate", paths }, _ => { }, mine.Token, e =>
+            {
+                if (!mine.IsCancellationRequested)
+                    buttons.First(b => b.Name.Equals(e.Mode, StringComparison.OrdinalIgnoreCase)).Tag =
+                        $"{Format.About(e.Seconds)}\n{(e.Saved < 1 ? "Same size" : $"{e.Saved:0}% smaller")}";
+            });
+            if (!mine.IsCancellationRequested) estimated = true;
+        }
+        catch (OperationCanceledException) { }
+        catch (EngineException)
+        {
+            if (mine.IsCancellationRequested) return;
+            estimated = true;                           // compressing will say what is wrong
+            for (var i = 0; i < buttons.Length; i++) buttons[i].Tag = hints[i];
+        }
+    }
+
+    async Task Run(string what, object request, Func<JobResult, (string, string)> describe)
+    {
+        job = new();
+        estimating?.Cancel();                           // the job needs the whole processor
+        verb = what;
+        output = null;
+        ShowRunning();
+        Refresh();
+        try
+        {
+            var result = await Engine.Run(request, OnProgress, job.Token);
+            var (headline, detail) = describe(result);
+            ShowEnd(true, headline, detail, result.Problems);
+        }
+        catch (OperationCanceledException)
+        {
+            ShowIdle();
+            Headline.Text = "Cancelled";
+            Detail.Text = what == "Extracting" ? "Files that were already extracted have been kept." : "Nothing was saved.";
+        }
+        catch (EngineException e) { ShowEnd(false, what switch
+        {
+            "Compressing" => "Couldn't compress", "Extracting" => "Couldn't extract", _ => "This archive has a problem",
+        }, e.Message); }
+        finally
+        {
+            job.Dispose();
+            job = null;
+            Refresh();
+            if (closing) Close();
+            else if (!estimated) Estimate();
+        }
+    }
+
+    void OnProgress(JobProgress p)
+    {
+        if (job is not { IsCancellationRequested: false } || p.Total <= 0) return;
+        var part = Math.Clamp((double)p.Done / p.Total, 0, 1);
+        double now = clock.Elapsed.TotalSeconds, gap = now - lastTime;
+        if (gap >= 0.4)
+        {
+            var current = (p.Done - lastDone) / gap;
+            speed = speed == 0 ? current : speed * 0.75 + current * 0.25;
+            (lastTime, lastDone) = (now, p.Done);
+        }
+        var percent = (int)(part * 100);
+        MoveBar(part * 100);
+        Bar.Tag = percent >= 12 ? $"{percent}%" : "";
+        Taskbar.ProgressValue = part;
+        var facts = new List<string> { $"{percent}%" };
+        if (speed > 0) facts.Add($"{Format.Size(speed)}/s");
+        if (speed > 0 && now > 1 && percent < 100) facts.Add($"{Format.Time((p.Total - p.Done) / speed)} remaining");
+        facts.Add($"{Format.Size(p.Done)} of {Format.Size(p.Total)}");
+        Headline.Text = string.Join("  •  ", facts);
+        Detail.Text = p.Name == "" ? "Finishing..." : $"{verb}: {p.Name}";
+    }
+
+    void MoveBar(double value)
+    {
+        if (Animate) Bar.BeginAnimation(RangeBase.ValueProperty, new DoubleAnimation(value, TimeSpan.FromMilliseconds(180)));
+        else Bar.Value = value;
+    }
+
+    // ------------------------------------------------------------ status area
+
+    void ShowRunning()
+    {
+        clock.Restart();
+        (lastTime, lastDone, speed) = (0, 0, 0);
+        Bar.BeginAnimation(RangeBase.ValueProperty, null);
+        Bar.Value = 0;
+        Bar.Tag = "";
+        Set(bar: true, cancel: true);
+        CancelButton.IsEnabled = true;
+        Headline.Text = "Starting...";
+        Detail.Text = "Looking through your files";
+        Taskbar.ProgressValue = 0;
+        Taskbar.ProgressState = TaskbarItemProgressState.Normal;
+        Decorate(true);
+    }
+
+    void ShowIdle()
+    {
+        Set();
+        Headline.Text = "Ready";
+        Detail.Text = CompressTab.IsChecked == true
+            ? items.Count == 0 ? "Add files or a folder to begin." : "Choose a level, then press Compress."
+            : archive == null ? "Choose an archive to begin." : "Press Extract to unpack it.";
+    }
+
+    void ShowEnd(bool ok, string headline, string detail, string[]? problems = null)
+    {
+        Set(icon: true, show: ok && output != null);
+        var warn = problems is { Length: > 0 };
+        StatusIcon.Text = !ok ? "\uEA39" : warn ? "\uE7BA" : "\uE930";
+        StatusIcon.Foreground = new SolidColorBrush(!ok ? Color.FromRgb(0xFF, 0x8A, 0x8F)
+            : warn ? Color.FromRgb(0xFF, 0xC8, 0x5C) : Color.FromRgb(0x56, 0xD9, 0x8A));
+        Headline.Text = headline;
+        Headline.FontWeight = FontWeights.SemiBold;
+        Detail.Text = detail;
+        Detail.ToolTip = detail;
+        if (!warn) return;
+        Detail.Text += $"\n{problems!.Length:N0} {(problems.Length == 1 ? "item was" : "items were")} skipped or incomplete:";
+        Problems.ItemsSource = problems;
+        Problems.Visibility = Visibility.Visible;
+    }
+
+    void Set(bool bar = false, bool cancel = false, bool icon = false, bool show = false)
+    {
+        static Visibility V(bool on) => on ? Visibility.Visible : Visibility.Collapsed;
+        Bar.Visibility = V(bar);
+        CancelButton.Visibility = V(cancel);
+        StatusIcon.Visibility = V(icon);
+        ShowButton.Visibility = V(show);
+        Problems.Visibility = Visibility.Collapsed;
+        Problems.ItemsSource = null;
+        Headline.FontWeight = FontWeights.Normal;
+        Detail.ToolTip = null;
+        if (bar) return;
+        Taskbar.ProgressState = TaskbarItemProgressState.None;
+        Decorate(false);
+    }
+
+    /// The moving shine and sparks on the bar, only while working and if Windows animations are on.
+    void Decorate(bool on)
+    {
+        Bar.ApplyTemplate();
+        var shine = (TranslateTransform)Bar.Template.FindName("ShineMove", Bar);
+        var sparks = (Canvas)Bar.Template.FindName("Sparks", Bar);
+        sparks.Children.Clear();
+        shine.BeginAnimation(TranslateTransform.XProperty, null);
+        if (!on || !Animate) return;
+        shine.BeginAnimation(TranslateTransform.XProperty,
+            new DoubleAnimation(-1, 1, TimeSpan.FromSeconds(2.2)) { RepeatBehavior = RepeatBehavior.Forever });
+        for (var i = 0; i < 14; i++)
+        {
+            var size = 2 + Random.Shared.NextDouble() * 3;
+            var dot = new Ellipse { Width = size, Height = size, Fill = Brushes.White, Opacity = 0 };
+            Canvas.SetTop(dot, 3 + Random.Shared.NextDouble() * 15);
+            var from = Random.Shared.NextDouble() * 620;
+            var time = TimeSpan.FromSeconds(1.6 + Random.Shared.NextDouble() * 2);
+            var begin = TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2);
+            dot.BeginAnimation(Canvas.LeftProperty,
+                new DoubleAnimation(from, from + 50, time) { RepeatBehavior = RepeatBehavior.Forever, BeginTime = begin });
+            dot.BeginAnimation(OpacityProperty,
+                new DoubleAnimationUsingKeyFrames
+                {
+                    KeyFrames = { new LinearDoubleKeyFrame(0, KeyTime.FromPercent(0)), new LinearDoubleKeyFrame(0.7, KeyTime.FromPercent(0.5)), new LinearDoubleKeyFrame(0, KeyTime.FromPercent(1)) },
+                    Duration = time, RepeatBehavior = RepeatBehavior.Forever, BeginTime = begin,
+                });
+            sparks.Children.Add(dot);
+        }
+    }
+
+    void OnCancel(object sender, RoutedEventArgs e) => CancelJob();
+
+    void CancelJob()
+    {
+        CancelButton.IsEnabled = false;
+        Headline.Text = "Cancelling...";
+        job?.Cancel();
+    }
+
+    void OnShow(object sender, RoutedEventArgs e)
+    {
+        if (output != null && (File.Exists(output) || Directory.Exists(output)))
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{output}\""))?.Dispose();
+    }
+
+    // ----------------------------------------------------------------- window
+
+    void OnMinimize(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    void OnMaximize(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+    void OnCloseClick(object sender, RoutedEventArgs e) => Close();
+
+    void OnStateChanged(object? sender, EventArgs e)
+    {
+        var max = WindowState == WindowState.Maximized;
+        Root.Margin = new Thickness(max ? 8 : 0);       // Windows hangs maximized windows over the edge
+        MaxButton.Content = max ? "\uE923" : "\uE922";
+    }
+
+    void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (job == null) return;
+        e.Cancel = true;
+        if (closing || MessageBox.Show(this, "FastZip is still working. Stop and close?", "FastZip",
+                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        if (job == null) { Dispatcher.BeginInvoke(Close); return; }     // finished while the question was open
+        closing = true;
+        CancelJob();
+    }
+}
