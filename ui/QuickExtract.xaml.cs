@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -36,6 +37,9 @@ public partial class QuickExtract : Window
         try
         {
             var result = await work;
+            var helper = Path.Combine(AppContext.BaseDirectory, "FastZipHere.exe");
+            try { Process.Start(new ProcessStartInfo(helper) { ArgumentList = { "--show", result.Path } })?.Dispose(); }
+            catch (Win32Exception) { }                  // it only highlights the new folder
             if (result.Problems.Length == 0) return true;
             ShowEnd($"{result.Problems.Length:N0} {(result.Problems.Length == 1 ? "item was" : "items were")} skipped or incomplete",
                 $"The rest is in {result.Path}", result.Problems);

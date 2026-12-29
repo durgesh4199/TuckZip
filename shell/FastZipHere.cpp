@@ -1,5 +1,6 @@
 // "Extract here" for small archives: starts at once, because it needs neither .NET nor Python.
 //     FastZipHere.exe <archive>
+//     FastZipHere.exe --show <folder>      only highlight it (FastZip.exe uses this after a big archive)
 // It unpacks ordinary files and folders with the archive reader that is part of Windows (libarchive), into a
 // new folder next to the archive. At anything else (a big or damaged archive, a password, links, odd names) it
 // deletes what it made and lets FastZip.exe do it, which can show progress and explain problems.
@@ -7,6 +8,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <exdisp.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <string>
@@ -14,6 +18,7 @@
 #include <unordered_set>
 
 using std::wstring;
+using Microsoft::WRL::ComPtr;
 static const LONGLONG kBiggest = 32 << 20;      // bigger archives are quicker with FastZip's own engine
 static const ULONGLONG kPatience = 1500;        // ms; after that the user should see progress
 
@@ -172,6 +177,92 @@ static bool Unpack(Library& lib, const wstring& archive, const wstring& root)
     return true;
 }
 
+// The folder that a File Explorer window, tab or the desktop shows. Null if it shows something else.
+static ComPtr<IFolderView2> ViewOf(IDispatch* window, const wstring& path, int& rank)
+{
+    ComPtr<IServiceProvider> services;
+    ComPtr<IShellBrowser> browser;
+    ComPtr<IShellView> view;
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IPersistFolder2> folder;
+    PIDLIST_ABSOLUTE id = nullptr;
+    PWSTR shown = nullptr;
+    if (!window || FAILED(window->QueryInterface(IID_PPV_ARGS(&services)))
+        || FAILED(services->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser)))
+        || FAILED(browser->QueryActiveShellView(&view)) || FAILED(view.As(&folderView))
+        || FAILED(folderView->GetFolder(IID_PPV_ARGS(&folder))) || FAILED(folder->GetCurFolder(&id))) return nullptr;
+    auto same = SUCCEEDED(SHGetNameFromIDList(id, SIGDN_FILESYSPATH, &shown)) && !_wcsicmp(shown, path.c_str());
+    CoTaskMemFree(shown);
+    CoTaskMemFree(id);
+    if (!same) return nullptr;
+    HWND handle = nullptr;
+    view->GetWindow(&handle);
+    rank = GetAncestor(handle, GA_ROOT) == GetForegroundWindow() ? 2 : IsWindowVisible(handle) ? 1 : 0;
+    return folderView;
+}
+
+static bool IsSelected(IFolderView2* view, PCUITEMID_CHILD item)
+{
+    int count = 0;
+    ComPtr<IShellItemArray> selected;
+    ComPtr<IShellItem> first;
+    ComPtr<IParentAndItem> parts;
+    PITEMID_CHILD child = nullptr;
+    if (FAILED(view->ItemCount(SVGIO_SELECTION, &count)) || count != 1 || FAILED(view->GetSelection(FALSE, &selected))
+        || FAILED(selected->GetItemAt(0, &first)) || FAILED(first.As(&parts))
+        || FAILED(parts->GetParentAndItem(nullptr, nullptr, &child))) return false;
+    auto same = ILIsEqual((PCIDLIST_ABSOLUTE)child, (PCIDLIST_ABSOLUTE)item);
+    CoTaskMemFree(child);
+    return same;
+}
+
+// Selects the new folder where the user is looking at, or opens a window if nothing shows it.
+static void Highlight(const wstring& made)
+{
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return;
+    PIDLIST_ABSOLUTE id;
+    if (FAILED(SHParseDisplayName(made.c_str(), nullptr, &id, 0, nullptr))) return;
+    auto parent = made.substr(0, made.find_last_of(L'\\'));
+    if (parent.size() == 2) parent += L'\\';                            // "C:" means something else
+
+    ComPtr<IFolderView2> best;
+    auto bestRank = -1;
+    auto consider = [&](IDispatch* window)
+    {
+        int rank;
+        auto view = ViewOf(window, parent, rank);
+        if (view && rank > bestRank) { best = view; bestRank = rank; }
+    };
+    ComPtr<IShellWindows> windows;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&windows))))
+    {
+        long count = 0, handle;
+        windows->get_Count(&count);
+        VARIANT index = {}, none = {};
+        index.vt = VT_I4;
+        for (index.lVal = 0; index.lVal < count; index.lVal++)
+        {
+            ComPtr<IDispatch> window;
+            if (windows->Item(index, &window) == S_OK) consider(window.Get());
+        }
+        index.lVal = CSIDL_DESKTOP;
+        ComPtr<IDispatch> desktop;
+        if (windows->FindWindowSW(&index, &none, SWC_DESKTOP, &handle, SWFO_NEEDDISPATCH, &desktop) == S_OK) consider(desktop.Get());
+    }
+    if (!best) SHOpenFolderAndSelectItems(id, 0, nullptr, 0);
+    else
+    {
+        PCUITEMID_CHILD item = ILFindLastID(id);
+        for (int i = 0; i < 15; i++)            // the window may need a moment to notice the new folder
+        {
+            best->SelectAndPositionItems(1, &item, nullptr, SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED);
+            if (IsSelected(best.Get(), item)) break;
+            Sleep(100);
+        }
+    }
+    CoTaskMemFree(id);
+}
+
 static bool Extract(const wstring& archive)
 {
     WIN32_FILE_ATTRIBUTE_DATA info;
@@ -195,6 +286,7 @@ static bool Extract(const wstring& archive)
     if (Unpack(lib, archive, root))
     {
         SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, shown.c_str(), nullptr);      // show it at once
+        Highlight(shown);
         return true;
     }
     for (auto& path : files) DeleteFileW(path.c_str());
@@ -206,10 +298,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     int count;
     auto arguments = CommandLineToArgvW(GetCommandLineW(), &count);
-    if (!arguments || count != 2) return 2;
+    auto show = arguments && count == 3 && !wcscmp(arguments[1], L"--show");
+    if (!arguments || (count != 2 && !show)) return 2;
     std::vector<wchar_t> full(32768);
-    if (!GetFullPathNameW(arguments[1], (DWORD)full.size(), full.data(), nullptr)) return 2;
+    if (!GetFullPathNameW(arguments[count - 1], (DWORD)full.size(), full.data(), nullptr)) return 2;
     wstring archive = full.data();
+    if (show) { Highlight(archive); return 0; }
     if (Extract(archive)) return 0;
 
     GetModuleFileNameW(nullptr, full.data(), (DWORD)full.size());
