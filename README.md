@@ -15,9 +15,11 @@ processor at once.
 
 - **See it before you start.** Each level shows about how long it will take and how much space you'll save.
 - **Four levels**, from the quickest result to the smallest file.
-- **Right-click to use it.** "Compress with FastZip" and "Extract with FastZip" are in the File Explorer menu.
+- **Right-click to use it.** Compress files, or choose "Extract here" to unpack an archive without opening FastZip.
 - **Opens other archives too:** ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.
 - **Works offline.** Your files stay on your PC.
+- **Tells you about updates.** When it opens, FastZip asks GitHub if there is a newer version, and shows an Update
+  button if there is. Nothing is installed unless you click it.
 
 ## Install
 
@@ -54,6 +56,7 @@ music are already compressed, so they hardly shrink with any program.
 | `fastzip.py` | The engine and command line (Python 3.14 or newer, no other packages) |
 | `ui/` | The window (C#, WPF, .NET 10) |
 | `setup/`, `make_setup.py` | The installer, and the script that builds `FastZip-Setup.exe` |
+| `shell/`, `make_menu.py` | The quick "Extract here" and the Windows 11 menu entry (C++), and the script that builds them |
 | `menu.py` | Adds or removes the right-click entries when running from source |
 | `test_fastzip.py` | Engine tests |
 

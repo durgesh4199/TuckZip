@@ -1,0 +1,85 @@
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Interop;
+
+namespace FastZip;
+
+/// "Extract here": unpacks next to the archive without opening FastZip. This small window
+/// only appears if that takes a moment, or if something went wrong.
+public partial class QuickExtract : Window
+{
+    readonly CancellationTokenSource job = new();
+    bool running = true;
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    public QuickExtract()
+    {
+        InitializeComponent();
+        SourceInitialized += (_, _) =>
+        {
+            var on = 1;
+            DwmSetWindowAttribute(new WindowInteropHelper(this).Handle, 20, ref on, 4);     // dark title bar
+        };
+    }
+
+    /// Returns true if everything was extracted or the user cancelled, so there is nothing left to show.
+    internal async Task<bool> Extract(string archive)
+    {
+        Headline.Text = $"Extracting {Path.GetFileName(archive)}";
+        Detail.Text = "Starting...";
+        var work = Engine.Run(new { action = "extract", archive, folder = Path.GetDirectoryName(archive) }, OnProgress, job.Token);
+        if (await Task.WhenAny(work, Task.Delay(600)) != work) Show();
+        try
+        {
+            var result = await work;
+            if (result.Problems.Length == 0) return true;
+            ShowEnd($"{result.Problems.Length:N0} {(result.Problems.Length == 1 ? "item was" : "items were")} skipped or incomplete",
+                $"The rest is in {result.Path}", result.Problems);
+        }
+        catch (OperationCanceledException) { return true; }
+        catch (EngineException e) { ShowEnd($"Couldn't extract {Path.GetFileName(archive)}", e.Message, []); }
+        finally { running = false; }
+        return false;
+    }
+
+    void OnProgress(JobProgress p)
+    {
+        if (job.IsCancellationRequested || p.Total <= 0) return;
+        var part = Math.Clamp((double)p.Done / p.Total, 0, 1);
+        Bar.Value = part;
+        Taskbar.ProgressState = System.Windows.Shell.TaskbarItemProgressState.Normal;
+        Taskbar.ProgressValue = part;
+        Detail.Text = $"{(int)(part * 100)}%  •  {Format.Size(p.Done)} of {Format.Size(p.Total)}";
+    }
+
+    void ShowEnd(string headline, string detail, string[] problems)
+    {
+        running = false;
+        Headline.Text = headline;
+        Headline.TextWrapping = Detail.TextWrapping = TextWrapping.Wrap;
+        Detail.Text = detail;
+        Bar.Visibility = Visibility.Collapsed;
+        Taskbar.ProgressState = System.Windows.Shell.TaskbarItemProgressState.None;
+        Problems.ItemsSource = problems.Length > 8 ? [.. problems.Take(8), $"and {problems.Length - 8:N0} more"] : problems;
+        Problems.Visibility = problems.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        Stop.Content = "Close";
+        Stop.IsEnabled = true;
+        Show();
+        Activate();
+    }
+
+    void OnStop(object sender, RoutedEventArgs e) => Close();
+
+    void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (!running) return;
+        e.Cancel = true;                                // Extract ends by itself once the engine has stopped
+        Stop.IsEnabled = false;
+        Detail.Text = "Cancelling...";
+        job.Cancel();
+    }
+}

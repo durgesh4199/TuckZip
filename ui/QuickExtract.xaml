@@ -1,0 +1,26 @@
+<Window x:Class="FastZip.QuickExtract"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="FastZip" Width="480" SizeToContent="Height" ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen"
+        Foreground="{StaticResource Text}" Background="#17202B" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14"
+        UseLayoutRounding="True" Closing="OnClosing">
+  <Window.TaskbarItemInfo><TaskbarItemInfo x:Name="Taskbar"/></Window.TaskbarItemInfo>
+  <StackPanel x:Name="Root" Margin="24,20,24,22">
+    <TextBlock x:Name="Headline" FontSize="16" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+               AutomationProperties.LiveSetting="Polite"/>
+    <ProgressBar x:Name="Bar" Height="10" Maximum="1" Margin="0,16,0,0" AutomationProperties.Name="Progress">
+      <ProgressBar.Template>
+        <ControlTemplate TargetType="ProgressBar">
+          <Grid>
+            <Border x:Name="PART_Track" CornerRadius="5" Background="{StaticResource Line}"/>
+            <Border x:Name="PART_Indicator" CornerRadius="5" HorizontalAlignment="Left" Background="{StaticResource AccentGradient}"/>
+          </Grid>
+        </ControlTemplate>
+      </ProgressBar.Template>
+    </ProgressBar>
+    <TextBlock x:Name="Detail" Margin="0,12,0,0" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+    <ItemsControl x:Name="Problems" Margin="0,8,0,0" Foreground="{StaticResource Muted}" Visibility="Collapsed"/>
+    <Button x:Name="Stop" Style="{StaticResource Ghost}" Content="Cancel" IsCancel="True" Width="120" Margin="0,18,0,0"
+            HorizontalAlignment="Right" Click="OnStop"/>
+  </StackPanel>
+</Window>

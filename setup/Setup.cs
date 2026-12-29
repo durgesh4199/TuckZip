@@ -27,6 +27,7 @@ static class Installer
     public static readonly string Home = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "FastZip");
     static readonly string App = Path.Combine(Home, "FastZip.exe");
+    static readonly string Here = Path.Combine(Home, "FastZipHere.exe");      // extracts without a window
     static readonly string FileList = Path.Combine(Home, "files.txt");
     static readonly string StartMenu = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.Programs), "FastZip.lnk");
@@ -149,7 +150,10 @@ static class Installer
 
         AddEntry(Compress, "Compress with FastZip", "--compress", false);
         foreach (var type in Types())
-            AddEntry(ByType + "\\" + type + @"\shell\FastZipExtract", "Extract with FastZip", "--extract", true);
+        {
+            AddEntry(ByType + "\\" + type + @"\shell\FastZipExtractHere", "Extract here with FastZip", null, true);
+            AddEntry(ByType + "\\" + type + @"\shell\FastZipExtract", "Extract with FastZip...", "--extract", true);
+        }
         Shortcut.Create(StartMenu, App, Home);
         if (desktop) Shortcut.Create(Desktop, App, Home);
         using (var key = Registry.CurrentUser.CreateSubKey(UninstallKey))
@@ -179,7 +183,7 @@ static class Installer
             key.SetValue("Icon", App);
             if (single) key.SetValue("MultiSelectModel", "Single");
             using (var command = key.CreateSubKey("command"))
-                command.SetValue("", "\"" + App + "\" " + option + " \"%1\"");
+                command.SetValue("", option == null ? "\"" + Here + "\" \"%1\"" : "\"" + App + "\" " + option + " \"%1\"");
         }
     }
 
@@ -198,6 +202,7 @@ static class Installer
         Registry.CurrentUser.DeleteSubKeyTree(Compress, false);
         foreach (var type in Types())
         {
+            Registry.CurrentUser.DeleteSubKeyTree(ByType + "\\" + type + @"\shell\FastZipExtractHere", false);
             Registry.CurrentUser.DeleteSubKeyTree(ByType + "\\" + type + @"\shell\FastZipExtract", false);
             DeleteIfEmpty(ByType + "\\" + type + @"\shell");         // other programs may use these
             DeleteIfEmpty(ByType + "\\" + type);
@@ -210,15 +215,23 @@ static class Installer
         progress(1);
     }
 
-    // A running program can't delete itself, so Windows does it right after we close.
-    // rmdir only removes the folder if nothing else is in it.
+    // A running program can't delete itself, but it can be moved. The copy left in the temporary folder is
+    // small, and the next uninstall replaces it. The program folder only goes if nothing else is in it.
     public static void RemoveSelf()
     {
         var self = Assembly.GetExecutingAssembly().Location;
-        if (!string.Equals(Path.GetDirectoryName(self), Home, StringComparison.OrdinalIgnoreCase)) return;
-        Process.Start(new ProcessStartInfo("cmd.exe",
-            "/d /c ping -n 3 127.0.0.1 >nul & del \"" + self + "\" & rmdir \"" + Home + "\"")
-            { CreateNoWindow = true, UseShellExecute = false, WorkingDirectory = Path.GetTempPath() });
+        var folder = Path.GetDirectoryName(self);
+        if (!string.Equals(folder, Home, StringComparison.OrdinalIgnoreCase)) return;
+        try
+        {
+            var aside = Path.Combine(Path.GetTempPath(), "FastZip-Uninstall.exe");
+            Environment.CurrentDirectory = Path.GetTempPath();          // or this program keeps the folder in use
+            File.Delete(aside);
+            File.Move(self, aside);
+            Directory.Delete(folder);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 }
 

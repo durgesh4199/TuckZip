@@ -3,7 +3,7 @@
     python make_setup.py <empty folder for temporary files>
 
 It holds the window with its own .NET, the engine with its own small Python, and an uninstaller.
-Needs the .NET 10 SDK. Nothing is downloaded.
+Needs the .NET 10 SDK, and what make_menu.py needs. Nothing is downloaded.
 """
 import os
 import re
@@ -14,6 +14,7 @@ import zipfile
 from importlib.util import MAGIC_NUMBER
 import marshal
 
+import make_menu
 import menu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,6 +78,9 @@ def main():
         os.path.join(work, "build"), "-o", app, "-p:SelfContained=true", "-p:RestoreSources=" + empty,
         "-p:NuGetAudit=false")
     shutil.copy2(os.path.join(HERE, "fastzip.py"), app)
+    os.makedirs(os.path.join(work, "menu"))
+    make_menu.build(os.path.join(work, "menu"))
+    shutil.copy2(os.path.join(HERE, "FastZipHere.exe"), app)      # the menu package can't be included until it is signed
     bundle_python(os.path.join(app, "python"))
     notices = os.path.join(PACKAGES, "microsoft.netcore.app.runtime.win-x64")
     notices = os.path.join(notices, sorted(os.listdir(notices))[-1])

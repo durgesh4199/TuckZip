@@ -40,6 +40,9 @@
               BorderThickness="1" Padding="9,2,9,3" VerticalAlignment="Center">
         <TextBlock x:Name="VersionText" FontSize="13" Foreground="{StaticResource Muted}"/>
       </Border>
+      <Button x:Name="UpdateButton" Style="{StaticResource Ghost}" Height="30" Padding="12,0" FontSize="13" Margin="10,0,0,0"
+              BorderBrush="{StaticResource Accent}" VerticalAlignment="Center" Visibility="Collapsed"
+              WindowChrome.IsHitTestVisibleInChrome="True" Click="OnUpdate"/>
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
       <Button Style="{StaticResource Caption}" Content="&#xE921;" AutomationProperties.Name="Minimize" Click="OnMinimize"/>

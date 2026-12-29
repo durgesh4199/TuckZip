@@ -6,15 +6,18 @@
     python menu.py remove
 """
 import ctypes
+import filecmp
 import os
 import shutil
+import subprocess
 import sys
 import winreg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "FastZip")
-FILES = ("FastZip.exe", "fastzip.py", "menu.py")
-MADE = ("python.txt", "app.pyw")      # written at install; the first version's window
+NEW_MENU = ("FastZipMenu.dll", "FastZipMenu.msix")      # for the main right-click menu in Windows 11
+FILES = ("FastZip.exe", "FastZipHere.exe", "fastzip.py", "menu.py") + NEW_MENU
+MADE = ("python.txt", "app.pyw", "FastZipMenu.old")      # written at install; the first version's window
 COMPRESS = r"Software\Classes\AllFilesystemObjects\shell\FastZip"     # files and folders
 BY_TYPE = r"Software\Classes\SystemFileAssociations"
 # Explorer only looks at the last part of a name, so .tar.gz is listed as .gz.
@@ -45,12 +48,51 @@ def delete_key(key, only_if_empty=False):
         pass
 
 
+def package(script):
+    """Windows 11's main right-click menu only shows apps that register a package. True if it worked."""
+    if sys.getwindowsversion().build < 22000:
+        return False
+    shell = os.path.join(os.environ["SystemRoot"], r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command",
+                           "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; " + script],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                          env=dict(os.environ, FASTZIP_HOME=HOME))
+    if done.returncode:
+        print(done.stderr.strip())
+    return done.returncode == 0
+
+
+def remove_package():
+    package("Get-AppxPackage FastZip.Menu | Remove-AppxPackage")
+
+
+def same(name):
+    old = os.path.join(HOME, name)
+    return os.path.exists(old) and filecmp.cmp(os.path.join(HERE, name), old, shallow=False)
+
+
+def has_package():
+    return package("if (-not (Get-AppxPackage FastZip.Menu)) { exit 1 }")
+
+
+def add_package():
+    return package('Add-AppxPackage -Path "$env:FASTZIP_HOME\\FastZipMenu.msix" '
+                   '-ExternalLocation $env:FASTZIP_HOME -AllowUnsigned')
+
+
 def install():
     app = os.path.join(HOME, "FastZip.exe")
     os.makedirs(HOME, exist_ok=True)
+    # Adding the package needs an administrator until it is signed, so keep it unless the package itself changed.
+    names = [name for name in FILES if not same(name)]
+    if "FastZipMenu.msix" in names:
+        remove_package()
+    used, aside = os.path.join(HOME, "FastZipMenu.dll"), os.path.join(HOME, "FastZipMenu.old")
+    if "FastZipMenu.dll" in names and os.path.exists(used):
+        os.replace(used, aside)             # Windows may have it loaded: that allows a new name, not a new content
     if os.path.normcase(HERE) != os.path.normcase(HOME):
         try:
-            for name in FILES:
+            for name in names:
                 shutil.copy2(os.path.join(HERE, name), HOME)
         except PermissionError:
             sys.exit("Error: close FastZip first, then run this again.")
@@ -61,19 +103,29 @@ def install():
         f.write(sys.executable)             # the engine runs on this Python
     add_entry(COMPRESS, "Compress with FastZip", f'"{app}" --compress "%1"', app)
     for ext in TYPES:
-        add_entry(rf"{BY_TYPE}\{ext}\shell\FastZipExtract", "Extract with FastZip",
+        add_entry(rf"{BY_TYPE}\{ext}\shell\FastZipExtractHere", "Extract here with FastZip",
+                  f'"{os.path.join(HOME, "FastZipHere.exe")}" "%1"', app, single=True)
+        add_entry(rf"{BY_TYPE}\{ext}\shell\FastZipExtract", "Extract with FastZip...",
                   f'"{app}" --extract "%1"', app, single=True)
+    try:
+        os.remove(aside)
+    except OSError:
+        pass                                # gone already, or Windows still uses it: the next install removes it
+    main_menu = has_package() or add_package()
     refresh_explorer()
     print("Installed Compress and Extract entries for", app)
+    print("Main right-click menu:", "added" if main_menu else "not added, use Show more options")
 
 
 def remove():
+    remove_package()
     delete_key(COMPRESS + r"\command")
     delete_key(COMPRESS)
     for ext in TYPES:
         parent = rf"{BY_TYPE}\{ext}"
-        delete_key(parent + r"\shell\FastZipExtract\command")
-        delete_key(parent + r"\shell\FastZipExtract")
+        for name in ("FastZipExtract", "FastZipExtractHere"):
+            delete_key(rf"{parent}\shell\{name}\command")
+            delete_key(rf"{parent}\shell\{name}")
         delete_key(parent + r"\shell", only_if_empty=True)     # other programs may use these
         delete_key(parent, only_if_empty=True)
     refresh_explorer()

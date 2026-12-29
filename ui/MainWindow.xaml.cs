@@ -30,6 +30,8 @@ public partial class MainWindow : Window
     bool estimated;                                     // for what is in the list now
     readonly string[] hints;                            // shown under the levels while the list is empty
     bool closing;
+    Update? update;
+    string? setup;                                      // the downloaded update
 
     // Progress of the current job.
     string verb = "";
@@ -57,6 +59,55 @@ public partial class MainWindow : Window
             DwmSetWindowAttribute(handle, 20, ref on, 4);
             DwmSetWindowAttribute(handle, 34, ref border, 4);
         };
+    }
+
+    // ------------------------------------------------------------------ updates
+
+    /// Asks GitHub in the background. The button only appears if there is a newer version.
+    internal async void LookForUpdate()
+    {
+        update = await Update.Find(Assembly.GetExecutingAssembly().GetName().Version!);
+        if (update != null) ShowUpdate();
+    }
+
+    void ShowUpdate()
+    {
+        UpdateButton.Content = setup == null ? $"Update to {update!.Version}" : "Install update";
+        UpdateButton.ToolTip = $"FastZip {update!.Version} is available ({Format.Size(update.Size)})";
+        UpdateButton.IsEnabled = true;
+        UpdateButton.Visibility = Visibility.Visible;
+    }
+
+    async void OnUpdate(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (setup == null || !File.Exists(setup))
+            {
+                UpdateButton.IsEnabled = false;
+                UpdateButton.Content = "Downloading...";
+                var shown = 0;
+                setup = await update!.Download(part =>
+                {
+                    if ((int)(part * 100) > shown) UpdateButton.Content = $"Downloading {shown = (int)(part * 100)}%";
+                });
+            }
+            ShowUpdate();
+            if (job != null) return;                    // the button now says Install update, for when this is done
+            Process.Start(new ProcessStartInfo(setup) { UseShellExecute = true })?.Dispose();
+            Close();
+        }
+        catch (Exception error) when (error is System.Net.Http.HttpRequestException or IOException or InvalidDataException
+                                          or OperationCanceledException or UnauthorizedAccessException or Win32Exception)
+        {
+            ShowUpdate();
+            if (job == null) ShowEnd(false, "The update couldn't be installed", error switch
+            {
+                InvalidDataException => error.Message,
+                Win32Exception => "Windows didn't start the setup file.",
+                _ => "Check your internet connection, then try again.",
+            });
+        }
     }
 
     // ------------------------------------------------------------ opening files
