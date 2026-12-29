@@ -1,10 +1,13 @@
 """Build FastZip-Setup.exe: one file that installs FastZip on any 64-bit Windows 10 or 11 PC.
+Also FastZip-Update.zip, which an installed FastZip downloads to update itself.
 
     python make_setup.py <empty folder for temporary files>
 
 It holds the window with its own .NET, the engine with its own small Python, and an uninstaller.
 Needs the .NET 10 SDK, and what make_menu.py needs. Nothing is downloaded.
 """
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -21,6 +24,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FRAMEWORK = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 PACKAGES = os.path.join(os.path.expanduser("~"), ".nuget", "packages")
 MODULES = ("_bz2.pyd", "_ctypes.pyd", "_lzma.pyd", "_zstd.pyd", "select.pyd", "unicodedata.pyd", "libffi-8.dll")
+# The files that change from version to version. Everything else is .NET, Python and their licenses.
+OURS = {"FastZip.exe", "FastZip.dll", "FastZip.deps.json", "FastZip.runtimeconfig.json", "fastzip.py",
+        "FastZipHere.exe", "Uninstall.exe"}
 LEAVE_OUT = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "site-packages", "__pycache__", "venv",
              "pydoc_data", "lib2to3", "sqlite3", "turtle.py", "_pyrepl"}
 
@@ -65,22 +71,16 @@ def compile_setup(output, work, payload=None):
         os.path.join(work, "Version.cs"), os.path.join(HERE, "setup", "Setup.cs"))
 
 
-def main():
-    if len(sys.argv) != 2 or (os.path.isdir(sys.argv[1]) and os.listdir(sys.argv[1])):
-        sys.exit(__doc__)
-    work = os.path.abspath(sys.argv[1])
+def build_app(work, version):
+    """Everything that is installed, in work/app."""
     app, empty = os.path.join(work, "app"), os.path.join(work, "no-downloads")
     os.makedirs(empty)
-    with open(os.path.join(HERE, "ui", "FastZip.csproj"), encoding="utf-8-sig") as f:
-        version = re.search(r"<Version>(.*?)</Version>", f.read())[1]
-
+    # .NET stays in separate files, so that an update only needs OURS.
     run("dotnet", "publish", os.path.join("ui", "FastZip.csproj"), "-c", "Release", "--artifacts-path",
-        os.path.join(work, "build"), "-o", app, "-p:SelfContained=true", "-p:RestoreSources=" + empty,
-        "-p:NuGetAudit=false")
+        os.path.join(work, "build"), "-o", app, "-p:SelfContained=true", "-p:PublishSingleFile=false",
+        "-p:RestoreSources=" + empty, "-p:NuGetAudit=false", "-p:Version=" + version + ".0")
     shutil.copy2(os.path.join(HERE, "fastzip.py"), app)
-    os.makedirs(os.path.join(work, "menu"))
-    make_menu.build(os.path.join(work, "menu"))
-    shutil.copy2(os.path.join(HERE, "FastZipHere.exe"), app)      # the menu package can't be included until it is signed
+    shutil.copy2(os.path.join(HERE, "FastZipHere.exe"), app)
     bundle_python(os.path.join(app, "python"))
     notices = os.path.join(PACKAGES, "microsoft.netcore.app.runtime.win-x64")
     notices = os.path.join(notices, sorted(os.listdir(notices))[-1])
@@ -92,18 +92,52 @@ def main():
         f.write("\n".join(menu.TYPES))
     with open(os.path.join(work, "Version.cs"), "w", encoding="utf-8") as f:
         f.write('using System.Reflection;\n[assembly: AssemblyTitle("FastZip Setup")]\n'
-                f'[assembly: AssemblyProduct("FastZip")]\n[assembly: AssemblyVersion("{version}.0")]\n')
+                f'[assembly: AssemblyProduct("FastZip")]\n[assembly: AssemblyVersion("{version}.0.0")]\n')
     compile_setup(os.path.join(app, "Uninstall.exe"), work)
+    return app
+
+
+def files(app):
+    for folder, _, names in os.walk(app):
+        for name in names:
+            path = os.path.join(folder, name)
+            yield path, os.path.relpath(path, app)
+
+
+def make_update(app, output):
+    """OURS, and the SHA-256 of every installed file, so FastZip can tell if this is all it needs."""
+    hashes = {}
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for path, name in files(app):
+            with open(path, "rb") as f:
+                hashes[name] = hashlib.file_digest(f, "sha256").hexdigest()
+            if name in OURS:
+                z.write(path, name)
+        if missing := OURS - hashes.keys():
+            sys.exit(f"Missing: {missing}")
+        z.writestr("update.json", json.dumps(hashes, indent=0))
+
+
+def main():
+    if len(sys.argv) != 2 or (os.path.isdir(sys.argv[1]) and os.listdir(sys.argv[1])):
+        sys.exit(__doc__)
+    work = os.path.abspath(sys.argv[1])
+    with open(os.path.join(HERE, "ui", "FastZip.csproj"), encoding="utf-8-sig") as f:
+        version = re.search(r"<Version>(\d+\.\d+)\.0</Version>", f.read())[1]
+    os.makedirs(os.path.join(work, "menu"))
+    make_menu.build(os.path.join(work, "menu"))         # FastZipHere.exe; the menu itself must be signed first
+    app = build_app(work, version)
 
     payload = os.path.join(work, "payload.zip")
     with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for folder, _, names in os.walk(app):
-            for name in names:
-                path = os.path.join(folder, name)
-                z.write(path, os.path.relpath(path, app))
+        for path, name in files(app):
+            z.write(path, name)
     output = os.path.join(HERE, "FastZip-Setup.exe")
     compile_setup(output, work, payload)
-    print(f"{output}: {os.path.getsize(output) / 1e6:.1f} MB")
+    small = os.path.join(HERE, "FastZip-Update.zip")
+    make_update(app, small)
+    for path in (output, small):
+        print(f"{path}: {os.path.getsize(path) / 1e6:.1f} MB")
 
 
 if __name__ == "__main__":

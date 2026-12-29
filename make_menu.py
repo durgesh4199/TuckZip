@@ -65,7 +65,8 @@ def build(work):
                 f'@cl /nologo /std:c++17 /O2 /W4 /MT /EHsc /utf-8 "{HERE}\\shell\\FastZipHere.cpp" here.res '
                 '/Fe:FastZipHere.exe /link /SUBSYSTEM:WINDOWS /Brepro ole32.lib oleaut32.lib shell32.lib shlwapi.lib user32.lib\n')
     with open(os.path.join(work, "here.rc"), "w", encoding="utf-8") as f:
-        f.write('1 ICON "%s"\n' % os.path.join(HERE, "ui", "FastZip.ico").replace("\\", "\\\\"))
+        for number, icon in ((1, ("ui", "FastZip.ico")), (2, ("shell", "Archive.ico"))):       # 2 is for archives
+            f.write('%d ICON "%s"\n' % (number, os.path.join(HERE, *icon).replace("\\", "\\\\")))
     print(run(["cmd", "/d", "/c", ".\\build.cmd"], cwd=work).strip())
 
     package = os.path.join(work, "package")

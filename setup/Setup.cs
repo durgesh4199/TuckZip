@@ -36,6 +36,10 @@ static class Installer
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\FastZip";
     const string Compress = @"Software\Classes\AllFilesystemObjects\shell\FastZip";
     const string ByType = @"Software\Classes\SystemFileAssociations";
+    // FastZip's own file type, which gets its icon and opens in it. Not .zst or .xz: Windows opens those itself,
+    // and a second app for them gives them a blank icon until the user chooses one.
+    static readonly string[] Made = { ".fzip" };
+    const string Classes = @"Software\Classes\", Archive = "FastZip.Archive";
     static readonly string[] Older = { "python.txt", "menu.py", "app.pyw", "fastzip.py", "FastZip.exe" };
 
     public static readonly string Version = Assembly.GetExecutingAssembly().GetName().Version.ToString(2);
@@ -97,6 +101,8 @@ static class Installer
                                     .OrderByDescending(f => f.Length))
             if (folder.Length > Home.Length && Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any())
                 Directory.Delete(folder);
+        foreach (var name in new[] { "old", "update" })             // left by an update that was interrupted
+            if (Directory.Exists(Path.Combine(Home, name))) Retry(() => Directory.Delete(Path.Combine(Home, name), true));
         if (File.Exists(FileList)) File.Delete(FileList);
     }
 
@@ -154,6 +160,12 @@ static class Installer
             AddEntry(ByType + "\\" + type + @"\shell\FastZipExtractHere", "Extract here with FastZip", null, true);
             AddEntry(ByType + "\\" + type + @"\shell\FastZipExtract", "Extract with FastZip...", "--extract", true);
         }
+        SetValue(Classes + Archive, "FastZip archive");
+        SetValue(Classes + Archive + @"\DefaultIcon", "\"" + Here + "\",-2");
+        SetValue(Classes + Archive + @"\shell\open\command", "\"" + App + "\" \"%1\"");
+        foreach (var type in Made)
+            using (var key = Registry.CurrentUser.CreateSubKey(Classes + type))
+                if (string.IsNullOrEmpty(key.GetValue("") as string)) key.SetValue("", Archive);   // or another app has it
         Shortcut.Create(StartMenu, App, Home);
         if (desktop) Shortcut.Create(Desktop, App, Home);
         using (var key = Registry.CurrentUser.CreateSubKey(UninstallKey))
@@ -173,6 +185,11 @@ static class Installer
         }
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
         progress(1);
+    }
+
+    static void SetValue(string path, string value)
+    {
+        using (var key = Registry.CurrentUser.CreateSubKey(path)) key.SetValue("", value);
     }
 
     static void AddEntry(string path, string text, string option, bool single)
@@ -207,6 +224,13 @@ static class Installer
             DeleteIfEmpty(ByType + "\\" + type + @"\shell");         // other programs may use these
             DeleteIfEmpty(ByType + "\\" + type);
         }
+        foreach (var type in Made)
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(Classes + type, true))
+                if (key != null && key.GetValue("") as string == Archive) key.DeleteValue("");
+            DeleteIfEmpty(Classes + type);
+        }
+        Registry.CurrentUser.DeleteSubKeyTree(Classes + Archive, false);
         using (var key = Registry.CurrentUser.OpenSubKey(UninstallKey))
             if (key != null && key.GetValue("DesktopShortcut") != null) File.Delete(Desktop);
         File.Delete(StartMenu);

@@ -21,8 +21,14 @@ MADE = ("python.txt", "app.pyw", "FastZipMenu.old")      # written at install; t
 COMPRESS = r"Software\Classes\AllFilesystemObjects\shell\FastZip"     # files and folders
 BY_TYPE = r"Software\Classes\SystemFileAssociations"
 # Explorer only looks at the last part of a name, so .tar.gz is listed as .gz.
-TYPES = (".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2",
+TYPES = (".fzip", ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2",
          ".iso", ".cab")
+
+# FastZip's own file type, which gets its icon and opens in it. Not .zst or .xz: Windows opens those itself,
+# and a second app for them gives them a blank icon until the user chooses one.
+CLASSES = "Software\\Classes\\"
+MADE_TYPES = (".fzip",)
+ARCHIVE = "FastZip.Archive"
 
 
 def refresh_explorer():
@@ -46,6 +52,30 @@ def delete_key(key, only_if_empty=False):
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
     except FileNotFoundError:
         pass
+
+
+def add_types(app):
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLASSES + ARCHIVE) as k:
+        winreg.SetValue(k, None, winreg.REG_SZ, "FastZip archive")
+        winreg.SetValue(k, "DefaultIcon", winreg.REG_SZ, f'"{os.path.join(HOME, "FastZipHere.exe")}",-2')
+        winreg.SetValue(k, r"shell\open\command", winreg.REG_SZ, f'"{app}" "%1"')
+    for ext in MADE_TYPES:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLASSES + ext) as k:
+            if not winreg.QueryValue(k, None):              # leave it if another app has it
+                winreg.SetValue(k, None, winreg.REG_SZ, ARCHIVE)
+
+
+def remove_types():
+    for ext in MADE_TYPES:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CLASSES + ext, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+                if winreg.QueryValue(k, None) == ARCHIVE:
+                    winreg.DeleteValue(k, "")
+        except FileNotFoundError:
+            continue
+        delete_key(CLASSES + ext, only_if_empty=True)
+    for name in (r"\shell\open\command", r"\shell\open", r"\shell", r"\DefaultIcon", ""):
+        delete_key(CLASSES + ARCHIVE + name)
 
 
 def package(script):
@@ -107,6 +137,7 @@ def install():
                   f'"{os.path.join(HOME, "FastZipHere.exe")}" "%1"', app, single=True)
         add_entry(rf"{BY_TYPE}\{ext}\shell\FastZipExtract", "Extract with FastZip...",
                   f'"{app}" --extract "%1"', app, single=True)
+    add_types(app)
     try:
         os.remove(aside)
     except OSError:
@@ -121,6 +152,7 @@ def remove():
     remove_package()
     delete_key(COMPRESS + r"\command")
     delete_key(COMPRESS)
+    remove_types()
     for ext in TYPES:
         parent = rf"{BY_TYPE}\{ext}"
         for name in ("FastZipExtract", "FastZipExtractHere"):

@@ -19,7 +19,7 @@ processor at once.
 - **Opens other archives too:** ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.
 - **Works offline.** Your files stay on your PC.
 - **Tells you about updates.** When it opens, FastZip asks GitHub if there is a newer version, and shows an Update
-  button if there is. Nothing is installed unless you click it.
+  button if there is. Nothing is installed unless you click it. Most updates are small and don't need the setup.
 
 ## Install
 
@@ -31,12 +31,12 @@ It needs 64-bit Windows 10 or 11. The file isn't signed, so Windows may show a w
 
 ## Which level should I use?
 
-| Level | Best for | Creates |
-|---|---|---|
-| **Instant** | Getting it done as quickly as possible | `.tar.zst` |
-| **Turbo** | Quick, with a smaller file | `.tar.zst` |
-| **Balanced** | Most things | `.tar.zst` |
-| **Maximum** | The smallest file, when you can wait | `.tar.xz` |
+| Level | Best for |
+|---|---|
+| **Instant** | Getting it done as quickly as possible |
+| **Turbo** | Quick, with a smaller file |
+| **Balanced** | Most things |
+| **Maximum** | The smallest file, when you can wait |
 
 On one test folder (502 MB, about 12,300 files, 8-core PC), Balanced took 2.0 seconds and WinRAR's normal
 setting took 10.7 seconds, both for about 215 MB. Your results depend on your files and PC. Photos, videos and
@@ -46,7 +46,9 @@ music are already compressed, so they hardly shrink with any program.
 
 - FastZip can't open password-protected archives or add passwords.
 - Some RAR files made with a very large dictionary (over 64 MB) also need WinRAR to be installed.
-- To open a FastZip archive on another PC, use FastZip or another program that supports `.tar.zst` or `.tar.xz`.
+- New archives are `.fzip` files, which open in FastZip. For someone who doesn't have it, choose **For PCs without
+  FastZip** when saving: that makes a `.tar.zst` file (`.tar.xz` with Maximum), which Windows 11 can open. An `.fzip`
+  file can also be renamed to that later.
 
 <details>
 <summary><b>For developers</b></summary>
@@ -55,15 +57,15 @@ music are already compressed, so they hardly shrink with any program.
 |---|---|
 | `fastzip.py` | The engine and command line (Python 3.14 or newer, no other packages) |
 | `ui/` | The window (C#, WPF, .NET 10) |
-| `setup/`, `make_setup.py` | The installer, and the script that builds `FastZip-Setup.exe` |
+| `setup/`, `make_setup.py` | The installer, and the script that builds `FastZip-Setup.exe` and the small `FastZip-Update.zip` |
 | `shell/`, `make_menu.py` | The quick "Extract here" and the Windows 11 menu entry (C++), and the script that builds them |
 | `menu.py` | Adds or removes the right-click entries when running from source |
 | `test_fastzip.py` | Engine tests |
 
 ```
-python fastzip.py c photos.tar.zst C:\Photos --mode balanced
-python fastzip.py x photos.tar.zst -d D:\Restore
-python fastzip.py t photos.tar.zst
+python fastzip.py c photos.fzip C:\Photos --mode balanced
+python fastzip.py x photos.fzip -d D:\Restore
+python fastzip.py t photos.fzip
 ```
 
 `FastZip.exe` in this repository is only the window. It needs `fastzip.py` next to it, .NET 10 and Python 3.14.

@@ -35,7 +35,7 @@ class FastZipTests(unittest.TestCase):
         self.dir = self._tmp.name
         self.src = os.path.join(self.dir, "src")
         os.mkdir(self.src)
-        self.zst = os.path.join(self.dir, "a.tar.zst")
+        self.zst = os.path.join(self.dir, "a" + fz.OWN_TYPE)
 
     def put(self, name, data):
         path = fz._long(os.path.join(self.src, *name.split("/")))
@@ -59,13 +59,22 @@ class FastZipTests(unittest.TestCase):
         self.sample()
         for mode in fz.MODES:
             with self.subTest(mode):
-                archive = os.path.join(self.dir, mode + fz.MODES[mode].extension)
+                archive = os.path.join(self.dir, mode + fz.OWN_TYPE)
                 made = fz.create([self.src], archive, mode)
                 with open(archive, "rb") as f:       # the parallel path must be the one used
                     self.assertTrue(fz._read_table(f) or fz._read_xz_table(f))
                 out = fz.extract(archive, os.path.join(self.dir, "out"))
                 self.assertEqual(made.problems + out.problems, [])
                 self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
+
+    def test_standard_names(self):
+        self.put("a.txt", b"hello")
+        for mode, name, other in (("balanced", "s.tar.zst", "s.tar.xz"), ("maximum", "s.tar.xz", "s.tar.zst")):
+            path = os.path.join(self.dir, name)
+            fz.create([self.src], path, mode)
+            self.assertEqual(tree(os.path.join(fz.extract(path, self.dir).path, "src")), {"a.txt": b"hello"})
+            with self.assertRaises(fz.ArchiveError):
+                fz.create([self.src], os.path.join(self.dir, "x" + other), mode)
 
     def test_dates_are_kept(self):
         path = self.put("a.txt", b"a")
@@ -83,7 +92,7 @@ class FastZipTests(unittest.TestCase):
     def test_damage_is_detected(self):
         self.put("a.bin", random.Random(2).randbytes(3 * fz.MB))
         for mode in ("turbo", "maximum"):
-            archive = os.path.join(self.dir, "a" + fz.MODES[mode].extension)
+            archive = os.path.join(self.dir, "a" + fz.OWN_TYPE)
             fz.create([self.src], archive, mode)
             with open(archive, "rb") as f:
                 good = f.read()
@@ -167,18 +176,18 @@ class FastZipTests(unittest.TestCase):
     def test_window_gone_stops_job_quickly(self):
         words = [b"%d,%d\n" % (i, i * i % 9973) for i in range(3_000_000)]
         self.put("slow.csv", b"".join(words))
-        archive = os.path.join(self.dir, "a.tar.xz")
+        archive = os.path.join(self.dir, "a.fzip")
         start = time.monotonic()
         lines = self.serve({"action": "create", "paths": [self.src], "archive": archive,
                             "mode": "maximum"}, after=1.5)
         self.assertEqual(lines[-1]["type"], "cancelled")
         self.assertLess(time.monotonic() - start, 5)
-        self.assertEqual([n for n in os.listdir(self.dir) if n.startswith("a.tar.xz")], [])
+        self.assertEqual([n for n in os.listdir(self.dir) if n.startswith("a.fzip")], [])
 
     def test_archive_inside_source_and_same_names(self):
         self.put("one/x/1.txt", b"1")
         self.put("two/x/2.txt", b"2")
-        inside = os.path.join(self.src, "one", "x", "self.tar.zst")
+        inside = os.path.join(self.src, "one", "x", "self.fzip")
         r = fz.create([os.path.join(self.src, "one", "x"), os.path.join(self.src, "two", "x")], inside)
         self.assertEqual(r.files, 2)
         out = fz.extract(inside, os.path.join(self.dir, "out"))

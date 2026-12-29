@@ -20,18 +20,20 @@ namespace FastZip;
 
 public partial class MainWindow : Window
 {
+    const string OwnType = ".fzip";
     static readonly string[] ArchiveTypes =
-        [".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".iso", ".cab"];
+        [OwnType, ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".iso", ".cab"];
 
     readonly ObservableCollection<Item> items = [];
     string? archive, folder, output;
+    int saveAs = 1;                                     // the type picked last in the save dialog, from 1
     CancellationTokenSource? job;
     CancellationTokenSource? estimating;
     bool estimated;                                     // for what is in the list now
     readonly string[] hints;                            // shown under the levels while the list is empty
     bool closing;
     Update? update;
-    string? setup;                                      // the downloaded update
+    ReadyUpdate? ready;                                 // once it is downloaded
 
     // Progress of the current job.
     string verb = "";
@@ -72,42 +74,59 @@ public partial class MainWindow : Window
 
     void ShowUpdate()
     {
-        UpdateButton.Content = setup == null ? $"Update to {update!.Version}" : "Install update";
-        UpdateButton.ToolTip = $"FastZip {update!.Version} is available ({Format.Size(update.Size)})";
+        UpdateButton.Content = ready == null ? $"Update to {update!.Version}" : "Install update";
+        UpdateButton.ToolTip = $"FastZip {update!.Version} is available";
         UpdateButton.IsEnabled = true;
         UpdateButton.Visibility = Visibility.Visible;
     }
 
     async void OnUpdate(object sender, RoutedEventArgs e)
     {
+        UpdateButton.IsEnabled = false;
         try
         {
-            if (setup == null || !File.Exists(setup))
+            if (ready == null)
             {
-                UpdateButton.IsEnabled = false;
                 UpdateButton.Content = "Downloading...";
                 var shown = 0;
-                setup = await update!.Download(part =>
+                ready = await update!.Prepare(AppContext.BaseDirectory, part =>
                 {
-                    if ((int)(part * 100) > shown) UpdateButton.Content = $"Downloading {shown = (int)(part * 100)}%";
+                    if ((int)(part * 100) != shown) UpdateButton.Content = $"Downloading {shown = (int)(part * 100)}%";
                 });
             }
-            ShowUpdate();
-            if (job != null) return;                    // the button now says Install update, for when this is done
-            Process.Start(new ProcessStartInfo(setup) { UseShellExecute = true })?.Dispose();
+            if (job != null) { ShowUpdate(); return; }  // it now says Install update, for when this is done
+            if (ready.Setup != null) Process.Start(new ProcessStartInfo(ready.Setup) { UseShellExecute = true })?.Dispose();
+            else
+            {
+                ready.Replace();
+                var app = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "FastZip.exe")) { ArgumentList = { "--updated" } };
+                // Bring back what was in the window, if it fits on a command line.
+                string[] open = ExtractTab.IsChecked == true ? archive == null ? [] : ["--extract", archive]
+                    : items.Count == 0 ? [] : ["--compress", .. items.Select(i => i.FullPath)];
+                if (open.Sum(a => a.Length + 3) < 30000) foreach (var a in open) app.ArgumentList.Add(a);
+                Process.Start(app)?.Dispose();
+            }
             Close();
         }
         catch (Exception error) when (error is System.Net.Http.HttpRequestException or IOException or InvalidDataException
-                                          or OperationCanceledException or UnauthorizedAccessException or Win32Exception)
+                                          or OperationCanceledException or UnauthorizedAccessException or Win32Exception
+                                          or System.Text.Json.JsonException)
         {
+            if (ready is { Setup: null }) update = update! with { Small = null };       // next time with the setup file
+            var replacing = ready != null;
+            ready = null;
             ShowUpdate();
-            if (job == null) ShowEnd(false, "The update couldn't be installed", error switch
-            {
-                InvalidDataException => error.Message,
-                Win32Exception => "Windows didn't start the setup file.",
-                _ => "Check your internet connection, then try again.",
-            });
+            if (job == null) ShowEnd(false, "The update couldn't be installed", error is InvalidDataException ? error.Message
+                : replacing ? "Nothing was changed. Try again to use the setup file instead."
+                : "Check your internet connection, then try again.");
         }
+    }
+
+    internal async void ShowUpdated()
+    {
+        var version = Assembly.GetExecutingAssembly().GetName().Version!;
+        Headline.Text = $"FastZip is now version {version.ToString(2)}";
+        await ReadyUpdate.Finish(AppContext.BaseDirectory, version);
     }
 
     // ------------------------------------------------------------ opening files
@@ -272,20 +291,30 @@ public partial class MainWindow : Window
 
     // ------------------------------------------------------------------- jobs
 
+    /// The path to save to. An ending the user typed wins over the type picked in the dialog.
+    static string WithType(string path, string standard, bool own)
+    {
+        if (path.EndsWith(standard, StringComparison.OrdinalIgnoreCase)) return path;
+        var typed = path.EndsWith(OwnType, StringComparison.OrdinalIgnoreCase);
+        return own ? typed ? path : path + OwnType : (typed ? path[..^OwnType.Length] : path) + standard;
+    }
+
     async void OnCompress(object sender, RoutedEventArgs e)
     {
         var mode = (LevelButtons.FirstOrDefault(b => b.IsChecked == true) ?? Balanced).Name.ToLowerInvariant();
-        var type = mode == "maximum" ? ".tar.xz" : ".tar.zst";
+        var standard = mode == "maximum" ? ".tar.xz" : ".tar.zst";       // the same file, by the name other programs know
         var first = items[0];
         var name = first.IsFolder ? Path.GetFileName(first.FullPath) : Path.GetFileNameWithoutExtension(first.FullPath);
         var dialog = new SaveFileDialog
         {
-            Title = "Save archive as", Filter = $"Archive (*{type})|*{type}", OverwritePrompt = false, AddExtension = false,
-            FileName = (name is "" or null ? "archive" : name) + type,
+            Title = "Save archive as", FilterIndex = saveAs,
+            Filter = $"FastZip archive (*{OwnType})|*{OwnType}|For PCs without FastZip (*{standard})|*{standard}", OverwritePrompt = false, AddExtension = false,
+            FileName = name is "" or null ? "archive" : name,
             InitialDirectory = Path.GetDirectoryName(first.FullPath) ?? "",
         };
         if (dialog.ShowDialog(this) != true) return;
-        var target = dialog.FileName.EndsWith(type, StringComparison.OrdinalIgnoreCase) ? dialog.FileName : dialog.FileName + type;
+        saveAs = dialog.FilterIndex;
+        var target = WithType(dialog.FileName, standard, saveAs == 1);
         if (File.Exists(target) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         var paths = items.Select(i => i.FullPath).ToArray();

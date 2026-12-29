@@ -14,8 +14,14 @@ public partial class App : Application
             _ = ExtractHere(Path.GetFullPath(here));
             return;
         }
-        var args = e.Args.Select(a => a is "--compress" or "--extract" ? a : Path.GetFullPath(a)).ToArray();
+        var updated = e.Args.FirstOrDefault() == "--updated";
+        var args = e.Args.Skip(updated ? 1 : 0).Select(a => a is "--compress" or "--extract" ? a : Path.GetFullPath(a)).ToArray();
         var first = SingleInstance.TryOwn();
+        for (var i = 0; !first && updated && i < 100; i++)      // the old version is closing
+        {
+            Thread.Sleep(100);
+            first = SingleInstance.TryOwn();
+        }
         for (var i = 0; !first && i < 10; i++)
         {
             if (SingleInstance.HandOver(args)) { Shutdown(); return; }
@@ -26,6 +32,7 @@ public partial class App : Application
         MainWindow = window;
         window.Show();
         window.Open(args);
+        if (updated) window.ShowUpdated();
         window.LookForUpdate();
         if (first)
             _ = SingleInstance.Listen(a => Dispatcher.Invoke(() => { window.Open(a); window.ComeToFront(); }));

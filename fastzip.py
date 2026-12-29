@@ -1,14 +1,14 @@
 """FastZip engine and command line.
 
-Archives are standard files made of independent chunks, so every CPU thread can
-compress or decompress at once:
+Archives are named .fzip. Inside they are standard files made of independent chunks, so
+every CPU thread can compress or decompress at once. Other programs open them by these names:
   instant, turbo, balanced  .tar.zst (Zstandard, with a "zstd seekable" table at the end)
   maximum                   .tar.xz  (LZMA2, one xz stream per chunk)
 It also unpacks ZIP, RAR, 7z, ISO, CAB and other tar, gz, xz, bz2 and zst files.
 
-    python fastzip.py c photos.tar.zst C:\\Photos --mode balanced
-    python fastzip.py x photos.tar.zst -d D:\\Restore
-    python fastzip.py t photos.tar.zst
+    python fastzip.py c photos.fzip C:\\Photos --mode balanced
+    python fastzip.py x photos.fzip -d D:\\Restore
+    python fastzip.py t photos.fzip
 """
 import argparse
 import bz2
@@ -48,7 +48,8 @@ IO_THREADS = 8
 MAX_FRAME = 1024 * MB          # refuse to trust a seek table with bigger frames
 SKIP_MAGIC = 0x184D2A5E
 SEEK_MAGIC = 0x8F92EAB1
-ARCHIVE_TYPES = (".tar.zst", ".tzst", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz",
+OWN_TYPE = ".fzip"
+ARCHIVE_TYPES = (OWN_TYPE, ".tar.zst", ".tzst", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz",
                  ".tar.bz2", ".tbz2", ".rar", ".7z", ".iso", ".cab")
 # RAR, 7z, CAB and ISO, by the bytes they are recognised by. A part of Windows reads those.
 VIA_WINDOWS = ((0, b"Rar!\x1a\x07"), (0, b"7z\xbc\xaf\x27\x1c"), (0, b"MSCF"), (32769, b"CD001"))
@@ -68,7 +69,7 @@ class Mode:
     stream: bool = False       # pack files while still finding them, in the order they are found
 
     @property
-    def extension(self):
+    def standard_type(self):
         return ".tar.xz" if self.xz else ".tar.zst"
 
 
@@ -612,9 +613,9 @@ def _pack_found(pool, paths, skip, mode, meter, big, problems):
 def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None):
     """Compress files and folders into a new archive."""
     mode_name, mode = mode, MODES[mode]
-    if not archive.lower().endswith(mode.extension):
-        raise ArchiveError(f"The {mode_name} mode makes {mode.extension} files, "
-                           f"so the archive name must end with that.")
+    if not archive.lower().endswith((OWN_TYPE, mode.standard_type)):
+        raise ArchiveError(f"The archive name must end with {OWN_TYPE}, "
+                           f"or with {mode.standard_type} in the {mode_name} mode.")
     start = time.perf_counter()
     result = Result(archive)
     target = _long(archive)
