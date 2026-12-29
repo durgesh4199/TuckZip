@@ -181,10 +181,12 @@
         </Border>
 
         <TextBlock Grid.Row="2" Text="Compression Level" FontSize="17" FontWeight="SemiBold" Margin="0,18,0,10"/>
-        <StackPanel x:Name="SeparateArea" Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,10" Visibility="Collapsed">
-          <CheckBox x:Name="Standard" Style="{StaticResource Check}" Content="For PCs without FastZip" Margin="0,0,22,0" Visibility="Collapsed"
+        <StackPanel x:Name="SeparateArea" Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,10">
+          <CheckBox x:Name="Recovery" Style="{StaticResource Check}" Content="Recovery data"
+                    ToolTip="Makes the archive about 5% bigger. FastZip can then repair it if a small part gets damaged later"/>
+          <CheckBox x:Name="Standard" Style="{StaticResource Check}" Content="For PCs without FastZip" Margin="20,0,0,0" Visibility="Collapsed"
                     ToolTip="Names them .tar.zst or .tar.xz, which other programs can open"/>
-          <CheckBox x:Name="Separate" Style="{StaticResource Check}" Content="Separate archive for each" Click="OnSeparate"
+          <CheckBox x:Name="Separate" Style="{StaticResource Check}" Content="Separate archive for each" Margin="20,0,0,0" Visibility="Collapsed" Click="OnSeparate"
                     ToolTip="Makes one archive per folder or file in the list, instead of one with everything"/>
         </StackPanel>
         <UniformGrid x:Name="Levels" Grid.Row="3" Columns="4" Margin="-7,0">

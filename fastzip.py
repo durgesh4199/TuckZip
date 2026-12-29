@@ -11,6 +11,7 @@ It also unpacks ZIP, RAR, 7z, ISO, CAB and other tar, gz, xz, bz2 and zst files.
     python fastzip.py t photos.fzip
 """
 import argparse
+import array
 import bisect
 import bz2
 import contextlib
@@ -103,6 +104,17 @@ class Unsupported(ArchiveError):
     pass
 
 
+class Damaged(ArchiveError):
+    pass
+
+
+class _Lost(OSError):
+    """One file in an archive is damaged. The others may be fine."""
+
+    def __init__(self):
+        super().__init__(5, "damaged, so it was left out")
+
+
 @dataclass
 class Result:
     path: str
@@ -112,6 +124,7 @@ class Result:
     seconds: float = 0.0
     problems: list = field(default_factory=list)
     archives: int = 1
+    repaired: bool = False     # the archive is damaged, but its recovery data made up for that
 
 
 def _no_progress(done, total, name, part=None, left=None):
@@ -758,8 +771,10 @@ def _pack_found(pool, paths, skip, mode, meter, big, problems):
         finder.join()
 
 
-def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, rates=None, leave_out=()):
-    """Compress files and folders into a new archive. `rates` can come from estimate()."""
+def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, rates=None, leave_out=(),
+           recovery=False):
+    """Compress files and folders into a new archive. `rates` can come from estimate().
+    `recovery` adds data that can repair the archive if a small part of it gets damaged later."""
     mode_name, mode = mode, MODES[mode]
     if not archive.lower().endswith((OWN_TYPE, mode.standard_type)):
         raise ArchiveError(f"The archive name must end with {OWN_TYPE}, "
@@ -804,6 +819,9 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, 
                 out.write(struct.pack("<II", SKIP_MAGIC, len(body)) + body)
         if mode.stream and not result.files and table[0][1] == 1024 and not result.problems:
             raise ArchiveError("Nothing to compress.")
+        if recovery:
+            _add_recovery(partial, mode.xz, cancel,
+                          lambda: progress(meter.total, meter.total, "adding recovery data", 1, None))
         progress(meter.total, meter.total, "", 1, 0)
         os.replace(partial, target)
     finally:
@@ -833,7 +851,7 @@ def _new_name(folder, path, ending):
 
 
 def create_each(paths, folder, ending=OWN_TYPE, mode="balanced", progress=_no_progress, cancel=None, rates=None,
-                sizes=None):
+                sizes=None, recovery=False):
     """Compress each of `paths` into an archive of its own in `folder`. Never overwrites. `sizes` are the
     bytes in each, as far as known, and only used for the progress."""
     start, result, made = time.perf_counter(), Result(folder, archives=0), []
@@ -856,7 +874,7 @@ def create_each(paths, folder, ending=OWN_TYPE, mode="balanced", progress=_no_pr
 
         archive = _new_name(folder, path, ending)
         try:
-            one = create([path], archive, mode, report, cancel, rates, made)
+            one = create([path], archive, mode, report, cancel, rates, made, recovery)
         except (ArchiveError, OSError) as e:
             if isinstance(e, OSError) and e.errno == 28:
                 raise ArchiveError(f"There is no space left on {_drive(folder)}. {len(made)} of {len(paths)} "
@@ -980,12 +998,224 @@ def estimate(paths, report, cancel):
     return Result("", len(files), original, seconds=time.perf_counter() - start)
 
 
+# ------------------------------------------------------------- recovery data
+#
+# It goes behind the finished archive, in a form that other programs skip: "skippable frames" of Zstandard, or
+# .xz streams after the end of the tar. The archive is divided into segments, and each of those into ROWS equal
+# rows. The recovery data is all rows of a segment XORed. So of the blocks at the same place in each row, any one
+# can be rebuilt from the others, and damage can be as long as a row. Checksums tell which blocks are damaged.
+#
+#     head | XORed rows of each segment | checksums | checksums again | head again
+
+ROWS = 20                                        # 1 / ROWS is how much bigger the archive gets
+WIDEST = 32 * MB                                 # of a row
+PART = 16 * MB                                   # what goes into one frame or stream
+PIECE = 65536                                    # see _xz_stored
+HEAD = struct.Struct("<16sQIIII")                # RECOVERY, archive size, block size, rows, widest row, xz or not
+RECOVERY = b"FastZip recovery"
+HEAD_SIZE = HEAD.size + 4
+
+
+def _segments(length, block, rows, widest):
+    """Yield (start, size, width of a row)."""
+    for at in range(0, length, rows * widest):
+        size = min(length - at, rows * widest)
+        yield at, size, math.ceil(size / (rows * block)) * block
+
+
+def _stored_size(n):
+    """The size of _xz_stored(data) if there are n bytes of data."""
+    body = 13 + n + 3 * math.ceil(n / PIECE)
+    index = 2 + len(_number(body + 4)) + len(_number(n))
+    return 12 + body + -body % 4 + 4 + index + -index % 4 + 4 + 12
+
+
+def _add_recovery(path, xz, cancel, report):
+    length, block = os.path.getsize(path), 512
+    while block < 65536 and length > 32 * ROWS * block:
+        block *= 2
+    head = HEAD.pack(RECOVERY, length, block, ROWS, WIDEST, xz)
+    head += struct.pack("<I", zlib.crc32(head))
+    checks, own_checks = array.array("I"), array.array("I")
+    with open(path, "rb") as source, open(path, "ab") as out:
+        waiting = bytearray()
+
+        def put(data, last=False):
+            waiting.extend(data)
+            while len(waiting) >= PART or last and waiting:
+                part = bytes(waiting[:PART])
+                del waiting[:PART]
+                out.write(_xz_stored(part) if xz else struct.pack("<II", SKIP_MAGIC, len(part)) + part)
+
+        def add_checks(to, data):
+            view = memoryview(data)
+            to.extend(zlib.crc32(view[at:at + block]) for at in range(0, len(data), block))
+
+        put(head)
+        for start, size, width in _segments(length, block, ROWS, WIDEST):
+            total = 0
+            for at in range(start, start + size, width):
+                if cancel.is_set():
+                    raise Cancelled
+                report()
+                data = source.read(min(width, start + size - at))
+                add_checks(checks, data)
+                total ^= int.from_bytes(data, "little")
+            data = total.to_bytes(width, "little")
+            add_checks(own_checks, data)
+            put(data)
+        table = (checks + own_checks).tobytes()
+        table += struct.pack("<I", zlib.crc32(table))
+        put(table + table + head, last=True)
+
+
+class _Recovery:
+    """Reads an archive that has recovery data, and rebuilds what is damaged."""
+
+    def __init__(self, path, head):
+        _, self.length, self.block, self.rows, widest, self.xz = HEAD.unpack(head)
+        self.segments = list(_segments(self.length, self.block, self.rows, widest))
+        self.starts = [0, *itertools.accumulate(width for _, _, width in self.segments)]     # of the XORed rows
+        self.blocks = math.ceil(self.length / self.block)
+        self.table_size = 4 * (self.blocks + self.starts[-1] // self.block) + 4
+        self.size = 2 * HEAD_SIZE + self.starts[-1] + 2 * self.table_size
+        self.path, self.file, self.checks = path, None, None
+        self.lock, self.fixed = threading.Lock(), set()
+
+    @classmethod
+    def find(cls, path, everywhere=False):
+        """None if there is no recovery data. `everywhere` also finds it if the end of the file is damaged."""
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            at = 0 if everywhere else max(size - 4096, 0)
+            f.seek(at)
+            data = f.read(4 * MB)
+            while data:
+                i = data.find(RECOVERY)
+                while i >= 0:
+                    head = data[i:i + HEAD_SIZE]
+                    if len(head) == HEAD_SIZE and struct.unpack("<I", head[-4:])[0] == zlib.crc32(head[:-4]):
+                        _, length, block, rows, widest, _ = HEAD.unpack(head[:-4])
+                        if length and block and rows and widest and not widest % block and length < size:
+                            found = cls(path, head[:-4])
+                            # Not one that belongs to an archive inside this archive.
+                            if at + i == found.place(0) or not everywhere and (
+                                    at + i == found.place(found.size - HEAD_SIZE) and found.end() == size):
+                                return found
+                    i = data.find(RECOVERY, i + 1)
+                more = f.read(4 * MB)
+                if not more:
+                    return None
+                keep = data[-HEAD_SIZE:]
+                at += len(data) - len(keep)
+                data = keep + more
+        return None
+
+    def place(self, at):
+        """Where in the file a byte of the recovery data is."""
+        part, at = divmod(at, PART)
+        if self.xz:
+            return self.length + part * _stored_size(PART) + 27 + at + 3 * (at // PIECE)
+        return self.length + part * (PART + 8) + 8 + at
+
+    def end(self):
+        parts, rest = divmod(self.size, PART)
+        if self.xz:
+            return self.length + parts * _stored_size(PART) + (_stored_size(rest) if rest else 0)
+        return self.length + parts * (PART + 8) + (rest + 8 if rest else 0)
+
+    def _raw(self, at, n):
+        self.file.seek(at)
+        return self.file.read(n)
+
+    def _own(self, at, n):
+        """n bytes of the recovery data itself."""
+        data, step = [], PIECE if self.xz else PART
+        while n:
+            size = min(n, step - at % PART % step, PART - at % PART)
+            data.append(self._raw(self.place(at), size))
+            at, n = at + size, n - size
+        return b"".join(data)
+
+    def _open(self):
+        self.file, self.checks = open(self.path, "rb"), array.array("I")
+        for copy in (0, 1):
+            table = self._own(HEAD_SIZE + self.starts[-1] + copy * self.table_size, self.table_size)
+            if len(table) == self.table_size and struct.unpack("<I", table[-4:])[0] == zlib.crc32(table[:-4]):
+                self.checks.frombytes(table[:-4])
+                return
+
+    def _good(self, number):
+        """A block of the archive, or None if it is damaged."""
+        data = self._raw(number * self.block, min(self.block, self.length - number * self.block))
+        return data if zlib.crc32(data) == self.checks[number] else None
+
+    def _rebuild(self, number):
+        at = number * self.block
+        i = bisect.bisect_right([start for start, _, _ in self.segments], at) - 1
+        start, size, width = self.segments[i]
+        row, column = divmod(at - start, width)
+        own = self.starts[i] + column
+        data = self._own(HEAD_SIZE + own, self.block)
+        if zlib.crc32(data) != self.checks[self.blocks + own // self.block]:
+            return None
+        total = int.from_bytes(data, "little")
+        for other in range(start + column, start + size, width):
+            if other != at:
+                data = self._good(other // self.block)
+                if data is None:
+                    return None
+                total ^= int.from_bytes(data, "little")
+        data = total.to_bytes(self.block, "little")[:self.length - at]
+        if zlib.crc32(data) != self.checks[number]:
+            return None
+        self.fixed.add(number)
+        return data
+
+    def read(self, at, n):
+        """n bytes of the archive as they were when it was made, or None if there is too much damage."""
+        with self.lock:
+            if self.file is None:
+                self._open()
+            if not self.checks or n <= 0 or at + n > self.length:
+                return None
+            first, blocks = at // self.block, []
+            for number in range(first, (at + n - 1) // self.block + 1):
+                data = self._good(number)
+                if data is None:
+                    data = self._rebuild(number)
+                if data is None:
+                    return None
+                blocks.append(data)
+        at -= first * self.block
+        return b"".join(blocks)[at:at + n]
+
+    def close(self):
+        if self.file:
+            self.file.close()
+
+
+class _Mended:
+    """The archive as a file, read through its recovery data."""
+
+    def __init__(self, recovery):
+        self.recovery, self.at = recovery, 0
+
+    def seek(self, at):
+        self.at = at
+
+    def read(self, n):
+        data = self.recovery.read(self.at, n)
+        if data is None:
+            raise Damaged("The archive is damaged.")
+        self.at += n
+        return data
+
+
 # ----------------------------------------------------------------- extracting
 
-def _read_table(f):
-    """Return [(offset, packed size, size)], or None if there is no valid table."""
-    f.seek(0, 2)
-    end = f.tell()
+def _read_table(f, end):
+    """Return [(offset, packed size, size)], or None if there is no valid table. `end` is the archive's size."""
     if end < 17:
         return None
     f.seek(end - 9)
@@ -1016,10 +1246,9 @@ def _varint(data, at):
     raise ValueError
 
 
-def _read_xz_table(f):
+def _read_xz_table(f, end):
     """Like _read_table, for .xz: walk the stream footers from the end backwards."""
-    f.seek(0, 2)
-    end, rows = f.tell(), []
+    rows = []
     try:
         while end:
             if end < 32:
@@ -1053,21 +1282,35 @@ def _decompress_chunk(packed, size):
     d = lzma.LZMADecompressor(lzma.FORMAT_XZ) if packed[:6] == b"\xfd7zXZ\0" else zstd.ZstdDecompressor()
     data = d.decompress(packed, size + 1)
     if len(data) != size or not d.eof:
-        raise ArchiveError("The archive is damaged.")
+        raise Damaged("The archive is damaged.")
     return data
 
 
 class _Unpacker:
-    """Forward-only file that decompresses the chunks of a .tar.zst or .tar.xz in parallel."""
+    """Forward-only file that decompresses the chunks of a .tar.zst or .tar.xz in parallel. A damaged chunk
+    is repaired, or else becomes a hole: zeros, of which it remembers where they are."""
 
-    def __init__(self, f, rows, cancel):
-        self.f, self.rows, self.cancel = f, iter(rows), cancel
+    def __init__(self, f, rows, cancel, recovery=None):
+        self.f, self.rows, self.cancel, self.recovery = f, iter(rows), cancel, recovery
+        self.holes, self.loaded = [], 0
         self.report, self.total = lambda: None, sum(r[2] for r in rows)
         biggest = max(r[2] for r in rows) or 1
         self.workers = max(1, min(THREADS, _free_memory() // 2 // (2 * biggest)))
         self.pool = ThreadPoolExecutor(self.workers)
         self.pending = deque()
         self.view, self.at, self.pos = memoryview(b""), 0, 0
+
+    def _unpack(self, offset, data, packed, size):
+        """Returns None if the chunk is damaged beyond repair."""
+        bad = (Damaged, zstd.ZstdError, lzma.LZMAError, EOFError)
+        with contextlib.suppress(*bad):
+            return _decompress_chunk(data, size)
+        fixed = self.recovery and self.recovery.read(offset, packed)
+        with contextlib.suppress(*bad):
+            return _decompress_chunk(fixed, size) if fixed else None
+
+    def damaged(self, start, end):
+        return any(a < end and b > start for a, b in self.holes)
 
     def _more(self):
         block = b""
@@ -1078,10 +1321,15 @@ class _Unpacker:
             while len(self.pending) <= self.workers and (row := next(self.rows, None)):
                 offset, packed, size = row
                 self.f.seek(offset)
-                self.pending.append(self.pool.submit(_decompress_chunk, self.f.read(packed), size))
+                self.pending.append((self.pool.submit(self._unpack, offset, self.f.read(packed), packed, size), size))
             if not self.pending:
                 return False
-            block = self.pending.popleft().result()
+            job, size = self.pending.popleft()
+            block = job.result()
+            if block is None:
+                block = bytes(size)
+                self.holes.append((self.loaded, self.loaded + size))
+            self.loaded += size
         self.view, self.at = memoryview(block), 0
         return True
 
@@ -1104,12 +1352,32 @@ class _Unpacker:
             self._more()
         return bytes(self.view[self.at:self.at + 512])
 
+    def next_header(self):
+        """After a hole: move on to the next thing that looks like a tar header. False if there is none."""
+        while True:
+            while len(self.view) - self.at < 512:            # it may be spread over two chunks
+                rest = bytes(self.view[self.at:])
+                if not self._more():
+                    return False
+                if rest:
+                    self.view = memoryview(rest + bytes(self.view))
+            data, first = self.view.obj, self.loaded - len(self.view)       # where in the tar the view begins
+            mark = data.find(b"ustar\0", self.at + 257)
+            while mark >= 0:
+                at = mark - 257
+                if at + 512 <= len(data) and not (first + at) % 512 and _is_header(data[at:at + 512]):
+                    self.at, self.pos = at, first + at
+                    return True
+                mark = data.find(b"ustar\0", mark + 1)
+            self.at = len(data) - self.loaded % 512
+            self.pos = first + self.at
+
     def tell(self):
         return self.pos
 
     def seek(self, pos):
         if pos < self.pos:
-            raise ArchiveError("The archive is damaged.")
+            raise Damaged("The archive is damaged.")
         for _ in self.pieces(pos - self.pos):
             pass
 
@@ -1181,6 +1449,13 @@ class _Writer:
         self.pool = ThreadPoolExecutor(IO_THREADS)
         self.batch, self.batch_size, self.pending = [], 0, deque()
         self.folders, self.times = {"": root}, []
+
+    def lost(self, size):
+        """`size` bytes of the archive are damaged beyond repair."""
+        if not self.result.files:
+            raise Damaged("The archive is damaged, and nothing in it could be rescued.")
+        self.problem("Damaged part", f"{size_text(size)} couldn't be read. Files that were in it are missing, "
+                                     "even if they aren't listed here")
 
     def expect(self, size):
         """`size` is what everything together takes at least."""
@@ -1281,6 +1556,11 @@ class _Checker:
     def __init__(self, result):
         self.result = result
 
+    def lost(self, size):
+        files = self.result.files
+        raise Damaged("The archive is damaged." + (
+            f" Extracting it can still rescue {files:,} undamaged {'file' if files == 1 else 'files'}." if files else ""))
+
     def expect(self, size):
         pass
 
@@ -1308,7 +1588,7 @@ class _Checker:
 
 def _check_size(got, expected):
     if got != expected:
-        raise ArchiveError("The archive is damaged or incomplete.")
+        raise Damaged("The archive is damaged or incomplete.")
 
 
 def _file_pieces(f, cancel, report):
@@ -1321,7 +1601,14 @@ def _file_pieces(f, cancel, report):
     except OSError as e:
         if e.errno:
             raise
-        raise ArchiveError("The archive is damaged.") from e      # gzip and bz2 say it this way
+        raise Damaged("The archive is damaged.") from e      # gzip and bz2 say it this way
+
+
+def _is_header(block):
+    try:
+        return int(block[148:154], 8) == sum(block[:148]) + 256 + sum(block[156:])
+    except ValueError:
+        return False
 
 
 def _quick_header(block):
@@ -1341,19 +1628,30 @@ def _quick_header(block):
 
 
 def _members(tar, reader):
-    """Go through `tar` like tarfile does, but much faster for ordinary entries."""
+    """Go through `tar` like tarfile does, but much faster for ordinary entries, and past damaged parts."""
     m = tar.next() if tar.firstmember else None
     end = tar.offset
-    while m:
-        yield m
-        reader.seek(end)
+    while m or reader.holes:
+        if m:
+            yield m
+            reader.seek(end)
+        elif reader.next_header():
+            end = reader.pos
+        else:
+            return
         m = None if tar.pax_headers else _quick_header(reader.peek())
         if m:
             reader.seek(end + 512)
             end += 512 + (m.size + 511) // 512 * 512
         else:
-            tar.offset = end
-            m = tar.next()
+            tar.offset = begin = end
+            try:
+                m = tar.next()
+                if m and reader.damaged(begin, m.offset_data):
+                    m = None                     # its name or size may be wrong
+            except (tarfile.TarError, ValueError):
+                if not reader.holes:
+                    raise
             end = tar.offset
 
 
@@ -1364,6 +1662,12 @@ def _walk_tar(tar, writer, progress, total, done, cancel, reader=None):
     def report(_=0):
         progress(min(done(), total), total, name)
 
+    def whole(m):
+        start = reader.pos
+        yield from reader.pieces(m.size)
+        if reader.holes and reader.damaged(start, start + m.size):
+            raise _Lost
+
     if reader:
         reader.report = report
     for m in _members(tar, reader) if reader else tar:
@@ -1373,8 +1677,11 @@ def _walk_tar(tar, writer, progress, total, done, cancel, reader=None):
         if m.isdir():
             writer.add_folder(m.name, m.mtime)
         elif m.isreg() and not m.issparse():
-            pieces = reader.pieces(m.size) if reader else _file_pieces(tar.extractfile(m), cancel, report)
-            writer.add_file(m.name, m.size, m.mtime, pieces)
+            pieces = whole(m) if reader else _file_pieces(tar.extractfile(m), cancel, report)
+            try:
+                writer.add_file(m.name, m.size, m.mtime, pieces)
+            except _Lost as e:
+                writer.problem(m.name, e.strerror)
         elif m.islnk():
             writer.add_copy(m.name, m.linkname, m.mtime)
         else:
@@ -1383,6 +1690,8 @@ def _walk_tar(tar, writer, progress, total, done, cancel, reader=None):
     if reader:
         reader.finish()
     writer.finish(report)
+    if reader and reader.holes:
+        writer.lost(sum(b - a for a, b in reader.holes))
 
 
 def _walk_zip(z, writer, progress, cancel):
@@ -1393,8 +1702,11 @@ def _walk_zip(z, writer, progress, cancel):
 
     def unzip(item):
         meter.name = item.filename
-        with z.open(item) as f:
-            yield from _file_pieces(f, cancel, meter.tick)
+        try:
+            with z.open(item) as f:
+                yield from _file_pieces(f, cancel, meter.tick)
+        except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, zstd.ZstdError, EOFError, Damaged) as e:
+            raise _Lost from e
         finished.append(item)
 
     for i in items:
@@ -1411,7 +1723,10 @@ def _walk_zip(z, writer, progress, cancel):
             if i.is_dir():
                 writer.add_folder(i.filename, mtime)
             else:
-                writer.add_file(i.filename, i.file_size, mtime, unzip(i), later=True)
+                try:
+                    writer.add_file(i.filename, i.file_size, mtime, unzip(i), later=True)
+                except _Lost as e:               # only when testing
+                    raise Damaged("The archive is damaged. Extracting it may still rescue some files.") from e
             meter.report()
         writer.finish(meter.report)
     finally:
@@ -1570,11 +1885,17 @@ def _walk_unrar(archive, parts, writer, result, progress, cancel):
 
 def _process(archive, writer, result, progress, cancel):
     """Hand everything in the archive to `writer`. What type it is depends on what's in it."""
-    reader = None
+    reader, recovery = None, _Recovery.find(_long(archive))
+
+    def table(f, end):
+        return _read_table(f, end) or _read_xz_table(f, end)
+
     try:
         with open(_long(archive), "rb") as f:
             info = os.fstat(f.fileno())
             result.packed, start = info.st_size, f.read(64 * 1024)
+            if recovery:
+                start = recovery.read(0, min(len(start), recovery.length)) or start
             writer.expect(info.st_size * 0.95)   # few archives are bigger than what is in them
             # Discs of a newer kind (UDF) say so in one of the first sectors. libarchive can't read
             # those, and would only show the older list of files that some have as well.
@@ -1595,15 +1916,24 @@ def _process(archive, writer, result, progress, cancel):
                 f.seek(0)
                 with zipfile.ZipFile(f) as z:
                     return _walk_zip(z, writer, progress, cancel)
-            rows = unpack and (_read_table(f) or _read_xz_table(f))
+            own = archive.lower().endswith(OWN_TYPE)
+            if own and not unpack and start[257:262] != b"ustar":
+                unpack = zstd.open               # only the beginning is damaged
+            rows = unpack and not recovery and table(f, info.st_size)
+            if own and unpack and not rows and not recovery:
+                recovery = _Recovery.find(_long(archive), everywhere=True)
+            if unpack and recovery:
+                with contextlib.suppress(Damaged):       # checks the table, and repairs it if needed
+                    rows = table(_Mended(recovery), recovery.length)
+                rows = rows or table(f, recovery.length)
             f.seek(0)
             if rows:
                 writer.expect(sum(size for _, _, size in rows))
-                reader = _Unpacker(f, rows, cancel)
+                reader = _Unpacker(f, rows, cancel, recovery)
             try:
                 tar = tarfile.open(fileobj=reader or f, mode="r:" if rows else "r:*")
             except tarfile.ReadError:
-                if not unpack:
+                if not unpack or reader and reader.holes:
                     raise
                 name = os.path.splitext(os.path.basename(archive))[0]
                 f.seek(0)
@@ -1612,8 +1942,17 @@ def _process(archive, writer, result, progress, cancel):
                         data, cancel, lambda _: progress(f.tell(), info.st_size, name)))
                 return writer.finish()
             with tar:
-                _walk_tar(tar, writer, progress, reader.total if reader else info.st_size,
-                          (reader or f).tell, cancel, reader)
+                try:
+                    _walk_tar(tar, writer, progress, reader.total if reader else info.st_size,
+                              (reader or f).tell, cancel, reader)
+                except (Damaged, tarfile.TarError, zstd.ZstdError, lzma.LZMAError, zlib.error, EOFError):
+                    if reader or isinstance(writer, _Checker):
+                        raise
+                    writer.finish()              # keep what came before the damage
+                    if not result.files:
+                        raise
+                    writer.problem("Damaged part", "the archive is damaged or cut off, so everything after "
+                                                   "this point is missing")
     except (tarfile.TarError, zipfile.BadZipFile, gzip.BadGzipFile, zstd.ZstdError, lzma.LZMAError,
             zlib.error, EOFError, NotImplementedError) as e:
         raise ArchiveError("Can't read this file. It is damaged, or not a type FastZip opens.") from e
@@ -1621,6 +1960,9 @@ def _process(archive, writer, result, progress, cancel):
         writer.close()
         if reader:
             reader.close()
+        if recovery:
+            result.repaired = bool(recovery.fixed)
+            recovery.close()
 
 
 def _new_folder(parent, archive):
@@ -1746,10 +2088,11 @@ def serve():
     threading.Thread(target=watch, daemon=True).start()
     try:
         if job["action"] == "create":
-            r = create(job["paths"], job["archive"], job["mode"], progress, cancel, job.get("rates"))
+            r = create(job["paths"], job["archive"], job["mode"], progress, cancel, job.get("rates"),
+                       recovery=job.get("recovery", False))
         elif job["action"] == "create_each":
             r = create_each(job["paths"], job["folder"], job["ending"], job["mode"], progress, cancel,
-                            job.get("rates"), job.get("sizes"))
+                            job.get("rates"), job.get("sizes"), job.get("recovery", False))
         elif job["action"] == "estimate":
             r = estimate(job["paths"], lambda mode, seconds, packed, saved, rates: send(
                 type="estimate", mode=mode, seconds=seconds, packed=packed, saved=saved, rates=rates), cancel)
@@ -1758,7 +2101,8 @@ def serve():
         else:
             r = test(job["archive"], progress, cancel)
         send(type="done", path=clean(r.path), files=r.files, original=r.original, packed=r.packed,
-             seconds=r.seconds, archives=r.archives, problems=[clean(p) for p in r.problems])
+             seconds=r.seconds, archives=r.archives, repaired=r.repaired,
+             problems=[clean(p) for p in r.problems])
     except Cancelled:
         send(type="cancelled")
     except MemoryError:
@@ -1778,6 +2122,7 @@ def main():
     c.add_argument("paths", nargs="+")
     c.add_argument("--mode", choices=MODES, default="balanced")
     c.add_argument("--overwrite", action="store_true")
+    c.add_argument("--recovery", action="store_true", help="add 5%% that can repair small damage later")
     x = sub.add_parser("x", help="extract into a new folder")
     x.add_argument("archive")
     x.add_argument("-d", "--dest", default=".")
@@ -1789,7 +2134,7 @@ def main():
         if a.cmd == "c":
             if os.path.exists(a.archive) and not a.overwrite:
                 raise ArchiveError(f"{a.archive} already exists (use --overwrite).")
-            r = create(a.paths, a.archive, a.mode)
+            r = create(a.paths, a.archive, a.mode, recovery=a.recovery)
         elif a.cmd == "x":
             r = extract(a.archive, a.dest)
         else:
@@ -1798,6 +2143,8 @@ def main():
         sys.exit(f"Error: {e}")
     print(f"{r.files} files, {size_text(r.original)} original, {size_text(r.packed)} packed, "
           f"{r.seconds:.2f}s -> {r.path}")
+    if r.repaired:
+        print("  The archive is damaged, but could be repaired. Make a new one.")
     for p in r.problems:
         print("  problem:", p)
     sys.exit(1 if r.problems else 0)

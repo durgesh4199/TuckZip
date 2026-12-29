@@ -285,7 +285,7 @@ public partial class MainWindow : Window
         AddButtons.IsEnabled = Levels.IsEnabled = BrowseButton.IsEnabled = FolderButton.IsEnabled = idle;
         RemoveButton.IsEnabled = List.SelectedItems.Count > 0;
         CompressButton.IsEnabled = idle && items.Count > 0;
-        SeparateArea.Visibility = items.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        Separate.Visibility = items.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
         Standard.Visibility = Each ? Visibility.Visible : Visibility.Collapsed;
         SeparateArea.IsEnabled = idle;
         CompressText.Text = Each ? $"Compress into {items.Count:N0} archives" : "Compress";
@@ -319,7 +319,7 @@ public partial class MainWindow : Window
             await Run("Compressing", new
             {
                 action = "create_each", paths, folder = place.FolderName, ending = Standard.IsChecked == true ? standard : OwnType,
-                mode, rates = estimate?.Rates, sizes = items.Select(i => i.Size).ToArray(),
+                mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true, sizes = items.Select(i => i.Size).ToArray(),
             }, r => Packed(r, $"{r.Archives:N0} {(r.Archives == 1 ? "archive" : "archives")} made  •  ", $"Saved in {place.FolderName}"));
             return;
         }
@@ -337,7 +337,7 @@ public partial class MainWindow : Window
         if (File.Exists(target) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         if (!SpaceAt(target, estimate)) return;
-        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates },
+        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true },
             r => Packed(r, "", $"Saved as {r.Path}"));
     }
 
@@ -350,10 +350,12 @@ public partial class MainWindow : Window
         if (waiting) ShowIdle();
     }
 
+    double Needed(JobEstimate e) => e.Packed * (Recovery.IsChecked == true ? 1.09 : 1.03);
+
     /// False if there may not be enough space and the user doesn't want to try.
     bool SpaceAt(string target, JobEstimate? estimate) =>
-        estimate == null || Disk.Free(target) is not { } free || free >= estimate.Packed * 1.03 || MessageBox.Show(this,
-            $"There may not be enough space on {Disk.Name(target)}\n\nThis needs about {Format.Size(estimate.Packed)}, and {Format.Size(free)} is free."
+        estimate == null || Disk.Free(target) is not { } free || free >= Needed(estimate) || MessageBox.Show(this,
+            $"There may not be enough space on {Disk.Name(target)}\n\nThis needs about {Format.Size(Needed(estimate))}, and {Format.Size(free)} is free."
             + "\n\nTry anyway?", "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
 
     (string, string) Packed(JobResult r, string start, string where)
@@ -371,14 +373,14 @@ public partial class MainWindow : Window
         await Run("Extracting", new { action = "extract", archive, folder = target }, r =>
         {
             output = r.Path;
-            return ($"Extracted {r.Files:N0} {(r.Files == 1 ? "file" : "files")}  •  {Format.Size(r.Original)}",
-                $"Took {Seconds(r.Seconds)}. Saved in {r.Path}");
+            return ($"Extracted {r.Files:N0} {(r.Files == 1 ? "file" : "files")}  •  {Format.Size(r.Original)}{(r.Repaired ? "  •  damage repaired" : "")}",
+                $"{(r.Repaired ? "The archive is damaged, so make a new one from these files." : $"Took {Seconds(r.Seconds)}.")} Saved in {r.Path}");
         });
     }
 
     async void OnTest(object sender, RoutedEventArgs e) =>
-        await Run("Checking", new { action = "test", archive }, r => ("No damage found",
-            r.Files > 0 ? $"All {r.Files:N0} files can be read." : "Everything in it can be read."));
+        await Run("Checking", new { action = "test", archive }, r => (r.Repaired ? "Damaged, but it can be repaired" : "No damage found",
+            r.Repaired ? "Extract it to get your files back, then make a new archive." : r.Files > 0 ? $"All {r.Files:N0} files can be read." : "Everything in it can be read."));
 
     static string Seconds(double s) => s < 60 ? $"{s:0.0} seconds" : $"{Format.Time(s)} minutes";
 

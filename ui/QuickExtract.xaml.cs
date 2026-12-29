@@ -42,7 +42,12 @@ public partial class QuickExtract : Window
             var helper = Path.Combine(AppContext.BaseDirectory, "FastZipHere.exe");
             try { Process.Start(new ProcessStartInfo(helper) { ArgumentList = { "--show", result.Path } })?.Dispose(); }
             catch (Win32Exception) { }                  // it only highlights the new folder
-            if (result.Problems.Length == 0) return true;
+            if (result.Problems.Length == 0 && !result.Repaired) return true;
+            if (result.Problems.Length == 0)
+            {
+                ShowEnd("Extracted, and damage was repaired", $"The archive is damaged, so make a new one from the files in {result.Path}", []);
+                return false;
+            }
             ShowEnd($"{result.Problems.Length:N0} {(result.Problems.Length == 1 ? "item was" : "items were")} skipped or incomplete",
                 $"The rest is in {result.Path}", result.Problems);
         }

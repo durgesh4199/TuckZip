@@ -64,7 +64,7 @@ class FastZipTests(unittest.TestCase):
                 archive = os.path.join(self.dir, mode + fz.OWN_TYPE)
                 made = fz.create([self.src], archive, mode)
                 with open(archive, "rb") as f:       # the parallel path must be the one used
-                    self.assertTrue(fz._read_table(f) or fz._read_xz_table(f))
+                    self.assertTrue(fz._read_table(f, os.path.getsize(archive)) or fz._read_xz_table(f, os.path.getsize(archive)))
                 out = fz.extract(archive, os.path.join(self.dir, "out"))
                 self.assertEqual(made.problems + out.problems, [])
                 self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
@@ -206,6 +206,43 @@ class FastZipTests(unittest.TestCase):
         self.assertEqual(out.archives, 2)
         packed = tree(fz.extract(os.path.join(self.src, "src.tar.zst"), os.path.join(self.dir, "out")).path)
         self.assertFalse([n for n in packed if n.endswith(".tar.zst")])
+
+    def damage(self, archive, start, size):
+        with open(archive, "r+b") as f:
+            f.seek(start)
+            old = f.read(size)
+            f.seek(start)
+            f.write(bytes(b ^ 0x55 for b in old))
+
+    def test_recovery_data_repairs(self):
+        self.sample()
+        for mode in fz.MODES:
+            plain = fz.create([self.src], self.zst, mode).packed
+            for start, size in ((0, 100), (plain // 2, plain // 25), (plain - 30, 30), (-300, 300)):
+                with self.subTest(mode, start=start):
+                    made = fz.create([self.src], self.zst, mode, recovery=True)
+                    self.assertLess(made.packed, plain * 1.06 + 5000)
+                    self.assertFalse(fz.test(self.zst).repaired)
+                    self.damage(self.zst, start % made.packed, size)
+                    out = fz.extract(self.zst, os.path.join(self.dir, "out"))
+                    self.assertEqual((out.problems, out.repaired), ([], start >= 0))
+                    self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
+
+    def test_rescues_undamaged_files(self):
+        self.sample()
+        whole = tree(self.src)
+        for mode in fz.MODES:
+            packed = fz.create([self.src], self.zst, mode).packed
+            for start in (0, packed // 3, packed * 2 // 3):
+                with self.subTest(mode, start=start):
+                    fz.create([self.src], self.zst, mode)
+                    self.damage(self.zst, start, 1000)
+                    out = fz.extract(self.zst, os.path.join(self.dir, "out"))
+                    self.assertTrue(out.files and out.problems)
+                    found = tree(os.path.join(out.path, "src"))
+                    self.assertEqual(found, {name: whole[name] for name in found})
+                    with self.assertRaises(fz.Damaged):
+                        fz.test(self.zst)
 
     def test_cancel_keeps_existing_archive(self):
         self.put("a.bin", bytes(5 * fz.MB))

@@ -8,7 +8,7 @@ namespace FastZip;
 
 /// Part (0 to 1) is how far the work is, and Left the seconds it still takes, if that is known.
 record JobProgress(long Done, long Total, string Name, double Part, double? Left);
-record JobResult(string Path, int Files, long Original, long Packed, double Seconds, int Archives, string[] Problems);
+record JobResult(string Path, int Files, long Original, long Packed, double Seconds, int Archives, bool Repaired, string[] Problems);
 /// Rates go back to the engine when it compresses the same files, so it knows what to expect.
 record JobEstimate(string Mode, double Seconds, long Packed, double Saved, JsonElement Rates);
 class EngineException(string message) : Exception(message);
@@ -74,7 +74,7 @@ static class Engine
                             break;
                         case "done":
                             result = new(Text("path"), (int)Number("files"), Number("original"), Number("packed"),
-                                m.GetProperty("seconds").GetDouble(), (int)Number("archives"),
+                                m.GetProperty("seconds").GetDouble(), (int)Number("archives"), m.GetProperty("repaired").GetBoolean(),
                                 [.. m.GetProperty("problems").EnumerateArray().Select(p => p.GetString()!)]);
                             break;
                         case "cancelled": cancelled = true; break;
