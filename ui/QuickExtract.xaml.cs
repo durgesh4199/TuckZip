@@ -23,7 +23,9 @@ public partial class QuickExtract : Window
         SourceInitialized += (_, _) =>
         {
             var on = 1;
-            DwmSetWindowAttribute(new WindowInteropHelper(this).Handle, 20, ref on, 4);     // dark title bar
+            var handle = new WindowInteropHelper(this).Handle;
+            Shortcut.UseId(handle);
+            DwmSetWindowAttribute(handle, 20, ref on, 4);     // dark title bar
         };
     }
 

@@ -58,8 +58,29 @@ static class Shortcut
 
     const string Id = "durgesh4199.FastZip";
 
+    [DllImport("shell32.dll", PreserveSig = false)]
+    static extern void SHGetPropertyStoreForWindow(IntPtr window, ref Guid type, out IPropertyStore store);
+
     /// Call this before the first window opens.
     public static void UseId() { SetCurrentProcessExplicitAppUserModelID(Id); }
+
+    /// Call this for each window before it shows. With the package for the Windows 11 menu installed, the program
+    /// counts as part of that. The taskbar then takes the icon from the package, unless the window has an id itself.
+    public static void UseId(IntPtr window)
+    {
+        var type = typeof(IPropertyStore).GUID;
+        IPropertyStore store;
+        try { SHGetPropertyStoreForWindow(window, ref type, out store); SetId(store); }
+        catch (COMException) { }                        // only the taskbar would miss it
+    }
+
+    static void SetId(IPropertyStore store)
+    {
+        var key = new PropertyKey { Group = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };      // AppUserModel.ID
+        var value = new PropertyText { Type = 31, Text = Marshal.StringToCoTaskMemUni(Id) };
+        try { store.SetValue(ref key, ref value); store.Commit(); }
+        finally { Marshal.FreeCoTaskMem(value.Text); }
+    }
 
     /// Gives the shortcuts to `target` that there are the id: in the Start menu, on the desktop and the taskbar.
     public static void Refresh(string target)
@@ -102,14 +123,7 @@ static class Shortcut
         shell.SetWorkingDirectory(folder);
         shell.SetDescription("Compress and extract files");
         shell.SetIconLocation(target, 0);
-        var key = new PropertyKey { Group = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };      // AppUserModel.ID
-        var value = new PropertyText { Type = 31, Text = Marshal.StringToCoTaskMemUni(Id) };
-        try
-        {
-            ((IPropertyStore)shell).SetValue(ref key, ref value);
-            ((IPropertyStore)shell).Commit();
-        }
-        finally { Marshal.FreeCoTaskMem(value.Text); }
+        SetId((IPropertyStore)shell);
         Directory.CreateDirectory(Path.GetDirectoryName(link) ?? "");
         ((IPersistFile)shell).Save(link, true);
     }

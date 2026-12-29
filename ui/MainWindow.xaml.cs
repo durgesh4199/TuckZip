@@ -59,6 +59,7 @@ public partial class MainWindow : Window
         {
             int on = 1, border = 0x00473B31;            // dark frame, #313B47 outline
             var handle = new WindowInteropHelper(this).Handle;
+            Shortcut.UseId(handle);
             DwmSetWindowAttribute(handle, 20, ref on, 4);
             DwmSetWindowAttribute(handle, 34, ref border, 4);
         };
@@ -284,6 +285,10 @@ public partial class MainWindow : Window
         AddButtons.IsEnabled = Levels.IsEnabled = BrowseButton.IsEnabled = FolderButton.IsEnabled = idle;
         RemoveButton.IsEnabled = List.SelectedItems.Count > 0;
         CompressButton.IsEnabled = idle && items.Count > 0;
+        SeparateArea.Visibility = items.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        Standard.Visibility = Each ? Visibility.Visible : Visibility.Collapsed;
+        SeparateArea.IsEnabled = idle;
+        CompressText.Text = Each ? $"Compress into {items.Count:N0} archives" : "Compress";
         ExtractButton.IsEnabled = TestButton.IsEnabled = idle && archive != null;
         var target = folder ?? Path.GetDirectoryName(archive);
         FolderText.Text = target ?? "Same folder as the archive";
@@ -304,7 +309,20 @@ public partial class MainWindow : Window
     {
         var mode = Level;
         var standard = mode == "maximum" ? ".tar.xz" : ".tar.zst";       // the same file, by the name other programs know
+        var estimate = estimates.GetValueOrDefault(mode);
         var first = items[0];
+        var paths = items.Select(i => i.FullPath).ToArray();
+        if (Each)
+        {
+            var place = new OpenFolderDialog { Title = $"Where to save the {items.Count} archives", InitialDirectory = Path.GetDirectoryName(first.FullPath) ?? "" };
+            if (place.ShowDialog(this) != true || !SpaceAt(place.FolderName, estimate)) return;
+            await Run("Compressing", new
+            {
+                action = "create_each", paths, folder = place.FolderName, ending = Standard.IsChecked == true ? standard : OwnType,
+                mode, rates = estimate?.Rates, sizes = items.Select(i => i.Size).ToArray(),
+            }, r => Packed(r, $"{r.Archives:N0} {(r.Archives == 1 ? "archive" : "archives")} made  •  ", $"Saved in {place.FolderName}"));
+            return;
+        }
         var name = first.IsFolder ? Path.GetFileName(first.FullPath) : Path.GetFileNameWithoutExtension(first.FullPath);
         var dialog = new SaveFileDialog
         {
@@ -318,19 +336,33 @@ public partial class MainWindow : Window
         var target = WithType(dialog.FileName, standard, saveAs == 1);
         if (File.Exists(target) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        var estimate = estimates.GetValueOrDefault(mode);
-        if (estimate != null && Disk.Free(target) is { } free && free < estimate.Packed * 1.03 && MessageBox.Show(this,
-                $"There may not be enough space on {Disk.Name(target)}\n\nThe archive needs about {Format.Size(estimate.Packed)}, and {Format.Size(free)} is free."
-                + "\n\nTry anyway?", "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        var paths = items.Select(i => i.FullPath).ToArray();
-        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates }, r =>
-        {
-            var saved = r.Original > 0 ? 100 * (1 - (double)r.Packed / r.Original) : 0;
-            output = r.Path;
-            return ($"{Format.Size(r.Original)} is now {Format.Size(r.Packed)}"
-                + (saved >= 0.5 ? $"  •  {saved:0}% smaller" : "  •  already compressed, no space saved"),
-                $"Took {Seconds(r.Seconds)}. Saved as {r.Path}");
-        });
+        if (!SpaceAt(target, estimate)) return;
+        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates },
+            r => Packed(r, "", $"Saved as {r.Path}"));
+    }
+
+    /// Whether each item in the list gets its own archive.
+    bool Each => Separate.IsChecked == true && items.Count > 1;
+
+    void OnSeparate(object sender, RoutedEventArgs e)
+    {
+        Refresh();
+        if (waiting) ShowIdle();
+    }
+
+    /// False if there may not be enough space and the user doesn't want to try.
+    bool SpaceAt(string target, JobEstimate? estimate) =>
+        estimate == null || Disk.Free(target) is not { } free || free >= estimate.Packed * 1.03 || MessageBox.Show(this,
+            $"There may not be enough space on {Disk.Name(target)}\n\nThis needs about {Format.Size(estimate.Packed)}, and {Format.Size(free)} is free."
+            + "\n\nTry anyway?", "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+
+    (string, string) Packed(JobResult r, string start, string where)
+    {
+        var saved = r.Original > 0 ? 100 * (1 - (double)r.Packed / r.Original) : 0;
+        output = r.Path;
+        return ($"{start}{Format.Size(r.Original)} is now {Format.Size(r.Packed)}"
+            + (saved >= 0.5 ? $"  •  {saved:0}% smaller" : "  •  already compressed, no space saved"),
+            $"Took {Seconds(r.Seconds)}. {where}");
     }
 
     async void OnExtract(object sender, RoutedEventArgs e)
@@ -367,7 +399,7 @@ public partial class MainWindow : Window
         var drive = Disk.Name(items[0].FullPath);
         var fits = free >= e.Packed * 1.03;
         Headline.Text = fits ? "Ready" : $"Not enough space on {drive}";
-        Detail.Text = $"The archive needs about {Format.Size(e.Packed)}, and {Format.Size(free)} is free on {drive}"
+        Detail.Text = $"{(Each ? "The archives need" : "The archive needs")} about {Format.Size(e.Packed)}, and {Format.Size(free)} is free on {drive}"
             + (fits ? "" : "\nSave it on another drive, or free up some space.");
     }
 
@@ -423,7 +455,7 @@ public partial class MainWindow : Window
         {
             ShowIdle();
             Headline.Text = "Cancelled";
-            Detail.Text = what == "Extracting" ? "Files that were already extracted have been kept." : "Nothing was saved.";
+            Detail.Text = what == "Extracting" ? "Files that were already extracted have been kept." : Each ? "Archives that were already finished have been kept." : "Nothing was saved.";
         }
         catch (EngineException e) { ShowEnd(false, what switch
         {

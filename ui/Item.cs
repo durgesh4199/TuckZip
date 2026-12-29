@@ -14,6 +14,7 @@ sealed class Item : INotifyPropertyChanged
     public string Title { get; }
     public bool IsFolder { get; }
     public string Details { get; private set; }
+    public long Size { get; private set; }              // 0 until it is counted
 
     public Item(string path)
     {
@@ -28,7 +29,7 @@ sealed class Item : INotifyPropertyChanged
         else
         {
             var kind = Path.GetExtension(path).TrimStart('.').ToUpperInvariant();
-            Details = $"{(kind == "" ? "File" : kind + " file")}  •  {Format.Size(new FileInfo(path).Length)}";
+            Details = $"{(kind == "" ? "File" : kind + " file")}  •  {Format.Size(Size = new FileInfo(path).Length)}";
         }
     }
 
@@ -62,6 +63,7 @@ sealed class Item : INotifyPropertyChanged
                 }
                 return (n, sum);
             });
+            Size = bytes;
             var unity = Directory.Exists(Path.Combine(FullPath, "Assets"))
                 && Directory.Exists(Path.Combine(FullPath, "ProjectSettings"));
             Details = $"Folder  •  {Format.Size(bytes)}  •  {files:N0} {(files == 1 ? "file" : "files")}"

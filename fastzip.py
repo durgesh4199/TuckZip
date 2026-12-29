@@ -111,6 +111,7 @@ class Result:
     packed: int = 0
     seconds: float = 0.0
     problems: list = field(default_factory=list)
+    archives: int = 1
 
 
 def _no_progress(done, total, name, part=None, left=None):
@@ -757,7 +758,7 @@ def _pack_found(pool, paths, skip, mode, meter, big, problems):
         finder.join()
 
 
-def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, rates=None):
+def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, rates=None, leave_out=()):
     """Compress files and folders into a new archive. `rates` can come from estimate()."""
     mode_name, mode = mode, MODES[mode]
     if not archive.lower().endswith((OWN_TYPE, mode.standard_type)):
@@ -767,7 +768,7 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, 
     result = Result(archive)
     target = _long(archive)
     partial = target + ".partial"
-    skip = {os.path.normcase(target), os.path.normcase(partial)}
+    skip = {os.path.normcase(path) for path in (target, partial, *map(_long, leave_out))}
     cancel = cancel or threading.Event()
     if mode.stream:
         workers, big = min(THREADS, STREAM_THREADS), []
@@ -815,6 +816,62 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, 
             os.remove(partial)
     result.packed = os.path.getsize(target)
     result.seconds = time.perf_counter() - start
+    return result
+
+
+def _new_name(folder, path, ending):
+    """A name for an archive of `path` that isn't taken yet."""
+    full = os.path.abspath(path)
+    name = os.path.basename(full) or os.path.splitdrive(full)[0].strip(":\\") or "files"
+    if not os.path.isdir(_long(full)):
+        name = os.path.splitext(name)[0]
+    base = os.path.join(folder, name)
+    archive, n = base + ending, 2
+    while os.path.exists(_long(archive)):
+        archive, n = f"{base} ({n}){ending}", n + 1
+    return archive
+
+
+def create_each(paths, folder, ending=OWN_TYPE, mode="balanced", progress=_no_progress, cancel=None, rates=None,
+                sizes=None):
+    """Compress each of `paths` into an archive of its own in `folder`. Never overwrites. `sizes` are the
+    bytes in each, as far as known, and only used for the progress."""
+    start, result, made = time.perf_counter(), Result(folder, archives=0), []
+    sizes = [size or 0 for size in sizes or [0] * len(paths)]
+    known = sum(sizes) + len(paths) * MB         # even an empty folder takes a moment
+    before = 0
+    for i, path in enumerate(paths):
+        weight = sizes[i] + MB
+        later = known - before - weight
+        begin, name = time.perf_counter(), os.path.basename(path)
+
+        def report(done, total, file, part=None, left=None):
+            part = done / total if part is None and total else part or 0
+            if left is not None:                 # the others go at the speed of this one and those before it
+                now = time.perf_counter()
+                left += later * (now - start + left) / (before + weight)
+            progress(result.original + done, result.original + total + sum(sizes[i + 1:]),
+                     f"{i + 1} of {len(paths)}  •  {file or name}",
+                     min((before + weight * part) / known, 1), left)
+
+        archive = _new_name(folder, path, ending)
+        try:
+            one = create([path], archive, mode, report, cancel, rates, made)
+        except (ArchiveError, OSError) as e:
+            if isinstance(e, OSError) and e.errno == 28:
+                raise ArchiveError(f"There is no space left on {_drive(folder)}. {len(made)} of {len(paths)} "
+                                   "archives were finished.") from e
+            result.problems.append(f"{name}: {e.strerror if isinstance(e, OSError) and e.strerror else e}")
+        else:
+            made.append(archive)
+            result.files += one.files
+            result.original += one.original
+            result.packed += one.packed
+            result.problems += one.problems
+        before += weight
+    if not made:
+        raise ArchiveError("None of these could be compressed. " + result.problems[0])
+    result.path, result.archives, result.seconds = made[0], len(made), time.perf_counter() - start
     return result
 
 
@@ -1690,6 +1747,9 @@ def serve():
     try:
         if job["action"] == "create":
             r = create(job["paths"], job["archive"], job["mode"], progress, cancel, job.get("rates"))
+        elif job["action"] == "create_each":
+            r = create_each(job["paths"], job["folder"], job["ending"], job["mode"], progress, cancel,
+                            job.get("rates"), job.get("sizes"))
         elif job["action"] == "estimate":
             r = estimate(job["paths"], lambda mode, seconds, packed, saved, rates: send(
                 type="estimate", mode=mode, seconds=seconds, packed=packed, saved=saved, rates=rates), cancel)
@@ -1698,7 +1758,7 @@ def serve():
         else:
             r = test(job["archive"], progress, cancel)
         send(type="done", path=clean(r.path), files=r.files, original=r.original, packed=r.packed,
-             seconds=r.seconds, problems=[clean(p) for p in r.problems])
+             seconds=r.seconds, archives=r.archives, problems=[clean(p) for p in r.problems])
     except Cancelled:
         send(type="cancelled")
     except MemoryError:

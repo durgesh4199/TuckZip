@@ -180,6 +180,33 @@ class FastZipTests(unittest.TestCase):
         self.assertAlmostEqual(shown[499], 50, delta=5)
         self.assertLess(max(abs(a - b) for a, b in zip(shown[100:], shown[101:])), 1)
 
+    def test_each_gets_its_own_archive(self):
+        self.put("one/a.txt", b"1" * 5000)
+        self.put("v1.2/b.txt", b"2" * 5000)          # a folder, so ".2" is no file type
+        self.put("other/one/c.txt", b"3")
+        self.put("photo.txt", b"4")
+        self.put("one.fzip", b"already here")
+        paths = [os.path.join(self.src, *n.split("/")) for n in ("one", "v1.2", "other/one", "photo.txt", "missing")]
+        lines = self.serve({"action": "create_each", "paths": paths, "folder": self.src, "ending": ".fzip",
+                            "mode": "balanced", "sizes": [5000, 5000, 1, 1, 0]})
+        done = lines[-1]
+        self.assertEqual((done["type"], done["archives"], done["files"], len(done["problems"])), ("done", 4, 4, 1))
+        self.assertIn("missing", done["problems"][0])
+        parts = [x["part"] for x in lines if x["type"] == "progress"]
+        self.assertEqual(parts, sorted(parts))
+        with open(os.path.join(self.src, "one.fzip"), "rb") as f:
+            self.assertEqual(f.read(), b"already here")
+        for name, inside in (("one (2)", "one\\a.txt"), ("v1.2", "v1.2\\b.txt"), ("one (3)", "one\\c.txt"), ("photo", "photo.txt")):
+            out = fz.extract(os.path.join(self.src, name + ".fzip"), os.path.join(self.dir, "out"))
+            self.assertIn(inside, tree(out.path))
+        # Saved inside a folder that is packed later: that one leaves the earlier archives out.
+        out = fz.create_each([paths[0], self.src], self.src, ".tar.zst", "instant")
+        with self.assertRaises(fz.ArchiveError):
+            fz.create_each([paths[-1]], self.src)
+        self.assertEqual(out.archives, 2)
+        packed = tree(fz.extract(os.path.join(self.src, "src.tar.zst"), os.path.join(self.dir, "out")).path)
+        self.assertFalse([n for n in packed if n.endswith(".tar.zst")])
+
     def test_cancel_keeps_existing_archive(self):
         self.put("a.bin", bytes(5 * fz.MB))
         with open(self.zst, "wb") as f:
