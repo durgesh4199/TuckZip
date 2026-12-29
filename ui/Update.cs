@@ -184,12 +184,15 @@ record ReadyUpdate(string? Setup, string Home, string[] Names)
         Discard(Path.Combine(Home, New));
     }
 
-    /// After the restart: remove the old files and show the new version in Windows' list of apps.
+    /// After the restart: remove the old files and do what else the setup would have done in Windows.
     public static async Task Finish(string home, Version version)
     {
         using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\FastZip", true))
             if (home.TrimEnd('\\').Equals(key?.GetValue("InstallLocation") as string, StringComparison.OrdinalIgnoreCase))
+            {
                 key!.SetValue("DisplayVersion", version.ToString(2));
+                ArchiveType.Register(home);
+            }
         for (var i = 0; i < 20 && !Discard(Path.Combine(home, Old)); i++) await Task.Delay(500);     // the old FastZip is still closing
     }
 

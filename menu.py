@@ -29,6 +29,9 @@ TYPES = (".fzip", ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz",
 CLASSES = "Software\\Classes\\"
 MADE_TYPES = (".fzip",)
 ARCHIVE = "FastZip.Archive"
+# The part of Windows 11 that shows .tar.zst files as folders. setup/ArchiveType.cs does the same.
+FOLDER = "{0C1FD748-B888-443D-9EC3-AD7E22D48808}"
+OPEN_FOLDER = "{11dbb47c-a525-400b-9e80-a54615a090c0}"
 
 
 def refresh_explorer():
@@ -59,6 +62,15 @@ def add_types(app):
         winreg.SetValue(k, None, winreg.REG_SZ, "FastZip archive")
         winreg.SetValue(k, "DefaultIcon", winreg.REG_SZ, f'"{os.path.join(HOME, "FastZipHere.exe")}",-2')
         winreg.SetValue(k, r"shell\open\command", winreg.REG_SZ, f'"{app}" "%1"')
+        try:
+            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "CLSID\\" + FOLDER))
+        except FileNotFoundError:
+            pass                                            # older Windows: open it in FastZip
+        else:
+            winreg.SetValue(k, "CLSID", winreg.REG_SZ, FOLDER)
+            with winreg.CreateKey(k, r"shell\open\command") as command:
+                winreg.SetValueEx(command, None, 0, winreg.REG_EXPAND_SZ, r"%SystemRoot%\Explorer.exe /idlist,%I,%L")
+                winreg.SetValueEx(command, "DelegateExecute", 0, winreg.REG_SZ, OPEN_FOLDER)
     for ext in MADE_TYPES:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLASSES + ext) as k:
             if not winreg.QueryValue(k, None):              # leave it if another app has it
@@ -74,7 +86,7 @@ def remove_types():
         except FileNotFoundError:
             continue
         delete_key(CLASSES + ext, only_if_empty=True)
-    for name in (r"\shell\open\command", r"\shell\open", r"\shell", r"\DefaultIcon", ""):
+    for name in (r"\shell\open\command", r"\shell\open", r"\shell", r"\DefaultIcon", r"\CLSID", ""):
         delete_key(CLASSES + ARCHIVE + name)
 
 

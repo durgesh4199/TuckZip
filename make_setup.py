@@ -68,7 +68,8 @@ def compile_setup(output, work, payload=None):
                                                 "System.Xaml", "System.IO.Compression")),
         "/resource:" + os.path.join(work, "types.txt") + ",types",
         *(["/resource:" + payload + ",payload"] if payload else []),
-        os.path.join(work, "Version.cs"), os.path.join(HERE, "setup", "Setup.cs"))
+        os.path.join(work, "Version.cs"), os.path.join(HERE, "setup", "ArchiveType.cs"),
+        os.path.join(HERE, "setup", "Setup.cs"))
 
 
 def build_app(work, version):

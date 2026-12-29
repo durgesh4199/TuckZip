@@ -46,7 +46,8 @@ music are already compressed, so they hardly shrink with any program.
 
 - FastZip can't open password-protected archives or add passwords.
 - Some RAR files made with a very large dictionary (over 64 MB) also need WinRAR to be installed.
-- New archives are `.fzip` files, which open in FastZip. For someone who doesn't have it, choose **For PCs without
+- New archives are `.fzip` files. On Windows 11, double-click one to look inside it like a folder. On Windows 10 it
+  opens in FastZip. For someone who doesn't have it, choose **For PCs without
   FastZip** when saving: that makes a `.tar.zst` file (`.tar.xz` with Maximum), which Windows 11 can open. An `.fzip`
   file can also be renamed to that later.
 
