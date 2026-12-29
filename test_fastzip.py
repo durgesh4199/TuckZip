@@ -3,6 +3,7 @@ import io
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import zipfile
 
 import fastzip as fz
@@ -135,6 +137,48 @@ class FastZipTests(unittest.TestCase):
         out = fz.extract(path, self.dir)
         self.assertEqual(tree(out.path), {"d": None, "d\\a.txt": b"hello"})
         self.assertEqual(len(out.problems), 1)
+
+    def test_needs_enough_space(self):
+        self.put("a.txt", b"0123456789" * 500_000)
+        fz.create([self.src], self.zst)
+        zipped, out = os.path.join(self.dir, "z.zip"), os.path.join(self.dir, "out")
+        with zipfile.ZipFile(zipped, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(os.path.join(self.src, "a.txt"), "a.txt")
+        for free, fits in ((4_999_999, False), (6_000_000, True)):
+            with unittest.mock.patch("shutil.disk_usage", return_value=shutil._ntuple_diskusage(0, 0, free)):
+                for archive in (self.zst, zipped):
+                    with self.subTest(archive, free=free):
+                        if fits:
+                            self.assertEqual(fz.extract(archive, out).problems, [])
+                        else:
+                            with self.assertRaisesRegex(fz.ArchiveError, "enough space on .:"):
+                                fz.extract(archive, out)
+                            self.assertEqual(os.listdir(out), [])
+
+    def test_estimate_and_time_left(self):
+        self.sample()
+        lines = self.serve({"action": "estimate", "paths": [self.src]})
+        self.assertEqual([x["mode"] for x in lines[:-1]], list(fz.MODES))
+        for x in lines[:-1]:
+            self.assertGreater(x["seconds"], 0)
+            made = fz.create([self.src], self.zst, x["mode"], rates=x["rates"])
+            self.assertAlmostEqual(x["packed"] / made.original, made.packed / made.original, delta=0.1)
+            job = {"action": "create", "paths": [self.src], "archive": self.zst, "mode": x["mode"], "rates": x["rates"]}
+            steps = [y for y in self.serve(job) if y["type"] == "progress"]
+            parts = [y["part"] for y in steps]
+            self.assertEqual(parts, sorted(parts))
+            self.assertTrue(all(0 <= y["part"] <= 1 and (y["left"] or 0) >= 0 for y in steps))
+
+    def test_countdown_is_calm(self):
+        with unittest.mock.patch("time.monotonic") as now:
+            now.return_value = 0
+            countdown, shown = fz._Countdown(), []
+            for tick in range(1, 1000):          # 100 seconds, at a speed that keeps changing
+                now.return_value = tick / 10
+                shown.append(countdown.update(tick / 1000 + 0.004 * (tick % 7 < 3), None))
+        self.assertEqual(shown[0], None)
+        self.assertAlmostEqual(shown[499], 50, delta=5)
+        self.assertLess(max(abs(a - b) for a, b in zip(shown[100:], shown[101:])), 1)
 
     def test_cancel_keeps_existing_archive(self):
         self.put("a.bin", bytes(5 * fz.MB))

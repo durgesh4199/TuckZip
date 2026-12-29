@@ -1,7 +1,7 @@
 <Window x:Class="FastZip.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="FastZip" Width="820" Height="850" MinWidth="760" MinHeight="640"
+        Title="FastZip" Icon="FastZip.ico" Width="820" Height="850" MinWidth="760" MinHeight="640"
         WindowStartupLocation="CenterScreen" AllowDrop="True" Foreground="{StaticResource Text}"
         FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14" UseLayoutRounding="True"
         DragEnter="OnDrag" DragOver="OnDrag" DragLeave="OnDragLeave" Drop="OnDrop"
@@ -182,16 +182,16 @@
 
         <TextBlock Grid.Row="2" Text="Compression Level" FontSize="17" FontWeight="SemiBold" Margin="0,18,0,10"/>
         <UniformGrid x:Name="Levels" Grid.Row="3" Columns="4" Margin="-7,0">
-          <RadioButton x:Name="Instant" Style="{StaticResource Level}" Margin="7,0" Tag="Quickest, light compression" AutomationProperties.Name="Instant">
+          <RadioButton x:Name="Instant" Style="{StaticResource Level}" Checked="OnLevel" Margin="7,0" Tag="Quickest, light compression" AutomationProperties.Name="Instant">
             <TextBlock Style="{StaticResource Icon}" FontSize="22" Text="&#xE916;"/>
           </RadioButton>
-          <RadioButton x:Name="Turbo" Style="{StaticResource Level}" Margin="7,0" Tag="Fast, smaller file" AutomationProperties.Name="Turbo">
+          <RadioButton x:Name="Turbo" Style="{StaticResource Level}" Checked="OnLevel" Margin="7,0" Tag="Fast, smaller file" AutomationProperties.Name="Turbo">
             <TextBlock Style="{StaticResource Icon}" FontSize="22" Text="&#xE945;"/>
           </RadioButton>
-          <RadioButton x:Name="Balanced" Style="{StaticResource Level}" Margin="7,0" IsChecked="True" Tag="Very fast, best for most things" AutomationProperties.Name="Balanced">
+          <RadioButton x:Name="Balanced" Style="{StaticResource Level}" Checked="OnLevel" Margin="7,0" IsChecked="True" Tag="Very fast, best for most things" AutomationProperties.Name="Balanced">
             <TextBlock Style="{StaticResource Icon}" FontSize="23" Text="&#xEC4A;"/>
           </RadioButton>
-          <RadioButton x:Name="Maximum" Style="{StaticResource Level}" Margin="7,0" Tag="Smallest file, slower processing" AutomationProperties.Name="Maximum">
+          <RadioButton x:Name="Maximum" Style="{StaticResource Level}" Checked="OnLevel" Margin="7,0" Tag="Smallest file, slower processing" AutomationProperties.Name="Maximum">
             <Path Data="{StaticResource Spring}" Stroke="{StaticResource Text}" StrokeThickness="1.7" Width="20" Height="24" Stretch="Uniform"/>
           </RadioButton>
         </UniformGrid>

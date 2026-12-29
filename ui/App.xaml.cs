@@ -8,6 +8,8 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        try { Shortcut.UseId(); }
+        catch (System.Runtime.InteropServices.COMException) { }     // only the taskbar would miss it
         if (e.Args is ["--extract-here", var here])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;

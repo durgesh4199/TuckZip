@@ -11,10 +11,12 @@ It also unpacks ZIP, RAR, 7z, ISO, CAB and other tar, gz, xz, bz2 and zst files.
     python fastzip.py t photos.fzip
 """
 import argparse
+import bisect
 import bz2
 import contextlib
 import ctypes
 import gzip
+import heapq
 import itertools
 import json
 import lzma
@@ -40,6 +42,8 @@ MB = 1024 * 1024
 THREADS = os.cpu_count() or 4
 CHUNK = 16 * MB                # how much data one thread takes at a time
 SAMPLE = 2 * MB                # size of the pieces that an estimate is based on
+SAMPLE_FILES = 400             # and how many small files it opens
+LONGER = 1.5                   # how much slower LZMA2 is on a whole chunk of text than on a sample
 STREAM_THREADS = 8             # more than that only get in each other's way
 STREAM_CHUNK = 4 * MB          # the chunks of the Instant mode
 STARTING = 0.15                # seconds until the engine runs
@@ -109,8 +113,9 @@ class Result:
     problems: list = field(default_factory=list)
 
 
-def _no_progress(done, total, name):
-    pass
+def _no_progress(done, total, name, part=None, left=None):
+    """`done` of `total` bytes. `part` (0 to 1) is how far the work is, as not all bytes take equally long,
+    and `left` how many seconds it still takes. Those are None if they aren't known."""
 
 
 def _long(path):
@@ -135,6 +140,23 @@ def _free_memory():
     status = Status(size=ctypes.sizeof(Status))
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
     return status.avail
+
+
+def _drive(path):
+    return os.path.splitdrive(os.path.abspath(path).removeprefix("\\\\?\\"))[0] or "the disk"
+
+
+def _check_space(folder, need):
+    """Stop before writing anything if `need` bytes can't fit in `folder`."""
+    try:
+        if getattr(os.stat(folder), "st_file_attributes", 0) & 0x800:
+            return                               # Windows compresses what is put here, so it may fit
+        free = shutil.disk_usage(folder).free
+    except OSError:
+        return                                   # some network drives don't tell
+    if need > free:
+        raise ArchiveError(f"There isn't enough space on {_drive(folder)}. This needs {size_text(need)}, "
+                           f"and {size_text(free)} is free. Free up some space, or choose another drive.")
 
 
 # ---------------------------------------------------------------- compressing
@@ -276,6 +298,7 @@ class _Chunk:
 
     def __init__(self, kind):
         self.kind, self.size, self.parts = kind, 0, []
+        self.work = self.reading = self.worked = self.begun = 0      # in seconds, see _Forecast
 
     @property
     def effort(self):
@@ -441,7 +464,7 @@ def _xz_filters(data, kind):
     return filters(*best, 6)
 
 
-def _pack_stream(chunk, mode, meter, tally):
+def _pack_stream(chunk, mode, reading, packing, tally):
     """Compress in small steps. Those fit in the processor's cache and use the same memory again,
     while asking Windows for new memory would take longer than the compressing."""
     step, size, out, held, waiting = MB // 4, 0, [], [], 0
@@ -451,10 +474,10 @@ def _pack_stream(chunk, mode, meter, tally):
         view = memoryview(held[0] if len(held) == 1 else b"".join(held))
         for at in range(0, len(view), step):
             out.append(c.compress(view[at:at + step]))
-            meter.tick(len(view[at:at + step]) / 2)
+            packing.tick(len(view[at:at + step]) / 2)
         held.clear()
 
-    for piece in _read_chunk(chunk, meter, tally):
+    for piece in _read_chunk(chunk, reading, tally):
         size += len(piece)
         if held and waiting + len(piece) > step:
             flush()
@@ -470,10 +493,16 @@ def _pack_stream(chunk, mode, meter, tally):
 def _pack(chunk, mode, meter):
     """Read and compress one chunk. Runs in a worker thread."""
     tally = _Tally()
+    reading, packing = _ChunkMeter(meter, chunk, chunk.reading), _ChunkMeter(meter, chunk, chunk.work - chunk.reading)
+    meter.begin(chunk)
     if mode.stream:
-        return *_pack_stream(chunk, mode, meter, tally), tally
-    data = b"".join(_read_chunk(chunk, meter, tally))
-    return _compress(data, chunk.kind, mode, meter, tally.original / 2 / (len(data) or 1)), len(data), tally
+        packed, size = _pack_stream(chunk, mode, reading, packing, tally)
+    else:
+        data = b"".join(_read_chunk(chunk, reading, tally))
+        size = len(data)
+        packed = _compress(data, chunk.kind, mode, packing, tally.original / 2 / (size or 1))
+    meter.end(chunk)
+    return packed, size, tally
 
 
 def _compress(data, kind, mode, meter, share):
@@ -512,7 +541,117 @@ class _Meter:
             self.done += amount
 
     def report(self):
-        self.progress(min(int(self.done), self.total), self.total, self.name)
+        self.progress(min(int(self.done), self.total), self.total, self.name, *self.forecast())
+
+    def forecast(self):
+        return None, None
+
+
+# How long things take before anything is known: seconds to open a small file, seconds to read a byte (all
+# threads together), and seconds to compress a byte (one thread) by the type of file or the kind of chunk.
+def _guess(mode):
+    if mode.xz:
+        pack = {OTHER: 0.6, PROGRAM: 0.5, MEDIA: 0.9, PACKED: 0.02}
+    else:
+        pack = {OTHER: 0.003 if mode.stream else 0.012, PACKED: 0.003}
+    return {"file": 0.0002, "read": 0.0005 / MB, "pack": {str(k): v / MB for k, v in pack.items()}}
+
+
+def _ext(name):
+    return os.path.splitext(name)[1].lower()
+
+
+def _work(chunk, rates, lanes):
+    """The seconds that one of `lanes` busy threads needs to read a chunk, and to compress it."""
+    pack, files, seconds = rates["pack"], 0, 0.0
+    usual = pack.get(str(chunk.kind), pack[str(OTHER)])
+    for part in chunk.parts:
+        if not isinstance(part, bytes):
+            source, name, _, _, length = part
+            files += source.__class__ is str
+            # Looking up the type of every tiny file would take longer than it is worth.
+            seconds += length * (usual if length < 65536 else pack.get(_ext(name), usual))
+    return lanes * (files * rates["file"] + chunk.size * rates["read"]), seconds
+
+
+class _Forecast(_Meter):
+    """A _Meter that also knows how long each chunk should take. While the job runs it compares that
+    with how long they do take."""
+
+    def __init__(self, total, progress, cancel, workers, rates, known):
+        super().__init__(total, progress, cancel)
+        self.workers, self.rates = workers, rates
+        self.trust = 0.7 * workers if known else 0.0     # how many seconds of evidence the rates count for
+        self.waiting, self.active = set(), set()
+        self.work = self.part = 0.0
+        self.ended = {}                                  # by kind: [seconds taken, seconds expected]
+        self.complete = False                            # whether all chunks have been added
+
+    def add(self, chunk, lanes=None):
+        chunk.reading, packing = _work(chunk, self.rates, lanes or self.workers)
+        chunk.work = chunk.reading + packing + 1e-6
+        with self.lock:
+            self.waiting.add(chunk)
+            self.work += chunk.work
+
+    def begin(self, chunk):
+        chunk.begun = time.perf_counter()
+        with self.lock:
+            self.waiting.discard(chunk)
+            self.active.add(chunk)
+
+    def end(self, chunk):
+        with self.lock:
+            self.active.discard(chunk)
+            row = self.ended.setdefault(chunk.kind, [0.0, 0.0])
+            row[0] += time.perf_counter() - chunk.begun
+            row[1] += chunk.work
+
+    def forecast(self):
+        if not self.complete:
+            return None, None
+        with self.lock:
+            now, active, waiting = time.perf_counter(), list(self.active), list(self.waiting)
+            seen = {kind: list(row) for kind, row in self.ended.items()}
+        for c in active:
+            row = seen.setdefault(c.kind, [0.0, 0.0])
+            row[0] += now - c.begun
+            row[1] += c.worked
+        busy, worked = (sum(row[i] for row in seen.values()) for i in (0, 1))
+        self.part = max(self.part, min(worked / self.work, 1))
+        if not self.trust and (busy < self.workers or worked < 0.02 * self.work):
+            return self.part, None
+
+        def pace(taken, expected, usual, trust):
+            """How much slower than expected. `usual` is what to assume without evidence."""
+            return (taken + usual * trust) / (expected + trust) if expected + trust else usual
+
+        overall = pace(busy, worked, 1, self.trust)
+        kinds = {kind: pace(*row, overall, self.workers) for kind, row in seen.items()}
+        rests = [(c.work - c.worked) * pace(now - c.begun, c.worked, kinds[c.kind], 1 + c.work / 2) for c in active]
+        later = [c.work * kinds.get(c.kind, overall) for c in waiting]
+        soonest = min(rests) if len(rests) >= self.workers else 0
+        return self.part, max((sum(rests) + sum(later)) / self.workers, *rests, soonest + max(later, default=0), 0)
+
+
+class _ChunkMeter:
+    """Passes on the progress within one chunk, when reading or when compressing it."""
+
+    def __init__(self, meter, chunk, seconds):
+        self.meter, self.chunk = meter, chunk
+        self.rate = 2 * seconds / (chunk.size or 1)      # both count for half of the bytes
+
+    def tick(self, amount):
+        self.meter.tick(amount)
+        self.chunk.worked = min(self.chunk.worked + amount * self.rate, self.chunk.work)
+
+    @property
+    def name(self):
+        return self.meter.name
+
+    @name.setter
+    def name(self, value):
+        self.meter.name = value
 
 
 def _in_order(pool, workers, work, chunks, meter):
@@ -541,7 +680,7 @@ def _share_out(mode):
 
 def _pack_found(pool, paths, skip, mode, meter, big, problems):
     """Find files and pack them at the same time. Yields like _in_order."""
-    jobs, chunk, total = queue.Queue(4 * THREADS), _Chunk(OTHER), 0
+    jobs, chunk, total, found = queue.Queue(4 * THREADS), _Chunk(OTHER), 0, deque()
 
     def send(job):
         while True:
@@ -550,13 +689,19 @@ def _pack_found(pool, paths, skip, mode, meter, big, problems):
             with contextlib.suppress(queue.Full):
                 return jobs.put(job, timeout=0.05)
 
-    def add(part, size):
+    def full():
         nonlocal chunk
+        meter.add(chunk)
+        found.append(chunk)
+        chunk = _Chunk(OTHER)
+        while found and not jobs.full():         # if it is, look further, so that the total is known soon
+            send(pool.submit(_pack, found.popleft(), mode, meter))
+
+    def add(part, size):
         chunk.parts.append(part)
         chunk.size += size
         if chunk.size >= STREAM_CHUNK:
-            send(pool.submit(_pack, chunk, mode, meter))
-            chunk = _Chunk(OTHER)
+            full()
 
     def file(path, name, st):
         nonlocal total
@@ -579,8 +724,10 @@ def _pack_found(pool, paths, skip, mode, meter, big, problems):
             _find(paths, skip, problems, meter.cancel,
                   lambda path, name, st: add(_header(name, 0, st.st_mtime, folder=True), 512), file)
             chunk.parts.append(bytes(1024))      # marks the end of a tar file
-            meter.total = total                  # only now is it known
-            send(pool.submit(_pack, chunk, mode, meter))
+            full()
+            meter.total, meter.complete = total, True        # only now is it known
+            while found:
+                send(pool.submit(_pack, found.popleft(), mode, meter))
             send(None)
         except Exception as e:
             with contextlib.suppress(Cancelled):
@@ -610,8 +757,8 @@ def _pack_found(pool, paths, skip, mode, meter, big, problems):
         finder.join()
 
 
-def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None):
-    """Compress files and folders into a new archive."""
+def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, rates=None):
+    """Compress files and folders into a new archive. `rates` can come from estimate()."""
     mode_name, mode = mode, MODES[mode]
     if not archive.lower().endswith((OWN_TYPE, mode.standard_type)):
         raise ArchiveError(f"The archive name must end with {OWN_TYPE}, "
@@ -623,16 +770,21 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None):
     skip = {os.path.normcase(target), os.path.normcase(partial)}
     cancel = cancel or threading.Event()
     if mode.stream:
-        meter, workers, big = _Meter(0, progress, cancel), min(THREADS, STREAM_THREADS), []
+        workers, big = min(THREADS, STREAM_THREADS), []
+        meter = _Forecast(0, progress, cancel, workers, rates or _guess(mode), bool(rates))
         pool = ThreadPoolExecutor(workers)
         results = _pack_found(pool, paths, skip, mode, meter, big, result.problems)
     else:
         folders, files = _scan(paths, skip, result.problems, cancel)
         if not folders and not files:
             raise ArchiveError("Nothing to compress.")
-        meter = _Meter(sum(f[2].st_size for f in files), progress, cancel)
         workers, limit = _share_out(mode)
         chunks, big = _plan(folders, files, limit)
+        meter = _Forecast(sum(f[2].st_size for f in files), progress, cancel, workers, rates or _guess(mode),
+                          bool(rates))
+        for chunk in chunks:
+            meter.add(chunk, min(workers, len(chunks)))
+        meter.complete = True
         pool = ThreadPoolExecutor(workers)
         results = _in_order(pool, workers, lambda chunk: _pack(chunk, mode, meter), chunks, meter)
     table = []
@@ -651,7 +803,7 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None):
                 out.write(struct.pack("<II", SKIP_MAGIC, len(body)) + body)
         if mode.stream and not result.files and table[0][1] == 1024 and not result.problems:
             raise ArchiveError("Nothing to compress.")
-        progress(meter.total, meter.total, "")
+        progress(meter.total, meter.total, "", 1, 0)
         os.replace(partial, target)
     finally:
         meter.failed = True                      # stops threads that are still working
@@ -666,9 +818,33 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None):
     return result
 
 
+def _duration(work, workers):
+    """When the last of these chunks is done, if `workers` threads take them on like _in_order does."""
+    ahead, free, done, latest = 2 * workers, [0.0] * min(workers, len(work)), [], 0.0
+    if len(work) <= ahead:
+        work = sorted(work, reverse=True)
+    for i, seconds in enumerate(work):
+        begin = max(heapq.heappop(free), done[i - ahead] if i >= ahead else 0)
+        heapq.heappush(free, begin + seconds)
+        latest = max(latest, begin + seconds)
+        done.append(latest)
+    return latest
+
+
+def _pick(chunks, count):
+    """Choose chunks from all over. Files that are compressed already are quick and all alike, so fewer of
+    those than there would be by their size."""
+    sums = list(itertools.accumulate(c.size * (0.2 if c.kind == PACKED else 1) for c in chunks))
+    if len(chunks) <= count or not sums[-1]:
+        return chunks[:count]
+    return [chunks[i] for i in sorted({bisect.bisect_left(sums, sums[-1] * (2 * k + 1) / (2 * count))
+                                       for k in range(count)})]
+
+
 def estimate(paths, report, cancel):
-    """Pack a small sample from all over the files in every mode, and work out from that how long
-    each mode takes and what it saves. Calls report(mode, seconds, percent saved) for each."""
+    """Read and pack a small sample from all over the files in every mode, and work out from that how
+    long each mode takes and what it saves. Calls report(mode, seconds, packed size, percent saved, rates)
+    for each."""
     start = time.perf_counter()
     folders, files = _scan(paths, set(), [], cancel)
     if not folders and not files:
@@ -679,28 +855,66 @@ def estimate(paths, report, cancel):
     total = 1024 + 512 * len(folders) + sum(512 + (f[2].st_size + 511) // 512 * 512 for f in files)
     count = max(8, THREADS)
     chunks, big = _plan(folders, files, SAMPLE if total > count * SAMPLE else CHUNK)      # if small, take it all
-    count = min(len(chunks), count)
-    chosen = [chunks[(2 * i + 1) * len(chunks) // (2 * count)] for i in range(count)]
+    chosen = _pick(chunks, count)
+    for chunk in chosen:                         # enough to see how well they compress
+        del chunk.parts[SAMPLE_FILES:]
 
-    def timed(work):
+    def timed(work, items):
         def run(item):
             begin = time.perf_counter()
             return work(item), time.perf_counter() - begin
-        done = list(pool.map(run, samples))
-        return [d[0] for d in done], sum(d[1] for d in done)
+        done = list(pool.map(run, items))
+        return [d[0] for d in done], [d[1] for d in done]
 
-    pool, samples = ThreadPoolExecutor(THREADS), chosen
+    def steady(seconds):
+        """The time all threads together take, without the odd hiccup."""
+        seconds = sorted(seconds)
+        some = seconds[:math.ceil(len(seconds) * 0.95)]
+        return sum(some) / (len(some) or 1) * len(seconds) / THREADS
+
+    def open_one(file):
+        meter.tick(0)                            # notices Cancel
+        with contextlib.suppress(OSError):
+            _read_whole(file[0], file[2].st_size)
+
+    pool = ThreadPoolExecutor(THREADS)
     try:
-        samples, reading = timed(lambda c: (b"".join(_read_chunk(c, meter, _Tally())), c.kind))
-        size = sum(len(data) for data, _ in samples) or 1
+        # Opening is what takes time with small files, mostly because the virus scanner looks at each.
+        small = [f for f in files if f[2].st_size <= SMALL_FILE]
+        some = small[::len(small) // SAMPLE_FILES + 1]
+        opening = steady(timed(open_one, some)[1]) / (len(some) or 1)
+        # It looks at all of a big file when that is opened, however little is read then.
+        sources = {p[0] for c in chosen for p in c.parts if not isinstance(p, bytes) and isinstance(p[0], _BigFile)}
+        scanning_big = steady(timed(lambda source: source.read(0, 0, meter), sources)[1])
+        samples, took = timed(lambda c: (b"".join(_read_chunk(c, meter, _Tally())), c.kind), chosen)
+        in_big = sum(p[4] for c in chosen for p in c.parts if not isinstance(p, bytes) and p[0] in sources)
+        in_small = sum(not isinstance(p, bytes) and p[0] not in sources for c in chosen for p in c.parts)
+        reading = scanning_big / sum(source.size for source in sources) if sources else 0
+        if in_big:                               # the time for small files is in `opening` already
+            reading += max(steady(took) - in_small * opening, 0.1 * steady(took)) / in_big
+        plans = {}
         for name, mode in MODES.items():
-            packed, packing = timed(lambda s: len(_compress(*s, mode, meter, 0)))
-            workers, limit = (THREADS, STREAM_CHUNK) if mode.stream else _share_out(mode)
-            jobs = math.ceil(total / limit)
-            lanes = min(workers, jobs)
-            rounds = 1 if jobs <= workers else jobs / lanes + (lanes - 1) / lanes / 2
-            seconds = STARTING + scanning + (reading + packing) / size * total / jobs * rounds
-            report(name, seconds, 100 * (1 - sum(packed) / size * total / original) if original else 0)
+            packed, packing = timed(lambda s: len(_compress(*s, mode, meter, 0)), samples)
+            sums = {}                            # by type of file and kind of chunk: [seconds, packed, size]
+            for chunk, (data, kind), after, seconds in zip(chosen, samples, packed, packing):
+                if mode.xz and kind in (OTHER, PROGRAM):
+                    seconds *= LONGER if len(data) <= 2 * SAMPLE else 1
+                keys = {_ext(p[1]) for p in chunk.parts if not isinstance(p, bytes)}
+                for key in keys | {str(kind), "all"}:
+                    row = sums.setdefault(key, [0, 0, 0])
+                    for i, x in enumerate((seconds, after, len(data))):
+                        row[i] += x
+            rates = {"file": opening, "read": reading,
+                     "pack": {key: row[0] / (row[2] or 1) for key, row in sums.items()}}
+            rates["pack"].setdefault(str(OTHER), rates["pack"].pop("all"))
+            workers, limit = (min(THREADS, STREAM_THREADS), STREAM_CHUNK) if mode.stream else _share_out(mode)
+            if limit not in plans:
+                plans[limit] = _plan(folders, files, limit)[0]
+            lanes = min(workers, len(plans[limit]))
+            seconds = STARTING + scanning + _duration([sum(_work(c, rates, lanes)) for c in plans[limit]], workers)
+            after = sum(c.size * sums.get(str(c.kind), sums["all"])[1] / (sums.get(str(c.kind), sums["all"])[2] or 1)
+                        for c in plans[limit])
+            report(name, seconds, int(after), 100 * (1 - after / original) if original else 0, rates)
     finally:
         meter.failed = True
         pool.shutdown(wait=True, cancel_futures=True)
@@ -911,6 +1125,10 @@ class _Writer:
         self.batch, self.batch_size, self.pending = [], 0, deque()
         self.folders, self.times = {"": root}, []
 
+    def expect(self, size):
+        """`size` is what everything together takes at least."""
+        _check_space(self.root, size)
+
     def folder(self, name):
         """The path for a folder, which is created. None if the name isn't safe."""
         if name not in self.folders:
@@ -942,6 +1160,8 @@ class _Writer:
         path = os.path.join(folder, leaf)
         if not later:
             if size is None or size > SMALL_FILE:
+                if size and size > 64 * MB:      # for the types that don't say what everything takes
+                    _check_space(self.root, size)
                 return self._done(*_save(name, path, size, mtime, pieces))
             pieces = list(pieces)
             _check_size(sum(map(len, pieces)), size)
@@ -972,7 +1192,7 @@ class _Writer:
     def _done(self, name, size, error):
         if error:
             if error.errno == 28:
-                raise ArchiveError("The disk is full.") from error
+                raise ArchiveError(f"There is no space left on {_drive(self.root)}.") from error
             return self.problem(name, error.strerror or str(error))
         self.result.files += 1
         self.result.original += size
@@ -1003,6 +1223,9 @@ class _Checker:
 
     def __init__(self, result):
         self.result = result
+
+    def expect(self, size):
+        pass
 
     def add_folder(self, name, mtime):
         pass
@@ -1106,17 +1329,21 @@ def _walk_tar(tar, writer, progress, total, done, cancel, reader=None):
 
 
 def _walk_zip(z, writer, progress, cancel):
-    items = z.infolist()
+    items, finished = z.infolist(), []
     meter = _Meter(sum(i.file_size for i in items), progress, cancel)
+    meter.forecast = lambda: (                   # creating a file takes about as long as writing 64 KB
+        (meter.done + len(finished) * 65536) / (meter.total + len(items) * 65536 or 1), None)
 
     def unzip(item):
         meter.name = item.filename
         with z.open(item) as f:
             yield from _file_pieces(f, cancel, meter.tick)
+        finished.append(item)
 
     for i in items:
         if i.flag_bits & 1:
             raise ArchiveError(LOCKED)
+    writer.expect(meter.total)
     try:
         for i in items:
             meter.tick(0)                        # notices Cancel
@@ -1291,6 +1518,7 @@ def _process(archive, writer, result, progress, cancel):
         with open(_long(archive), "rb") as f:
             info = os.fstat(f.fileno())
             result.packed, start = info.st_size, f.read(64 * 1024)
+            writer.expect(info.st_size * 0.95)   # few archives are bigger than what is in them
             # Discs of a newer kind (UDF) say so in one of the first sectors. libarchive can't read
             # those, and would only show the older list of files that some have as well.
             if any(start[at:at + 4] == b"NSR0" for at in range(32769, len(start), 2048)):
@@ -1313,6 +1541,7 @@ def _process(archive, writer, result, progress, cancel):
             rows = unpack and (_read_table(f) or _read_xz_table(f))
             f.seek(0)
             if rows:
+                writer.expect(sum(size for _, _, size in rows))
                 reader = _Unpacker(f, rows, cancel)
             try:
                 tar = tarfile.open(fileobj=reader or f, mode="r:" if rows else "r:*")
@@ -1394,6 +1623,32 @@ def size_text(n):
         n /= 1024
 
 
+class _Countdown:
+    """Turns progress into the seconds left, without jumping up and down."""
+
+    def __init__(self):
+        self.start = self.last = time.monotonic()
+        self.seen, self.shown = deque([(self.start, 0.0)]), None
+
+    def update(self, part, left):
+        """`left` is None if the job can't tell, and then it goes by the speed so far."""
+        now = time.monotonic()
+        if now - self.seen[-1][0] >= 0.5:
+            self.seen.append((now, part))
+            if len(self.seen) > 20:
+                self.seen.popleft()
+        if left is None and part > 0.005 and now - self.start > 1:
+            since, before = self.seen[0]
+            speed = (part / (now - self.start) + max(part - before, 0) / (now - since)) / 2
+            left = (1 - part) / speed
+        if left is not None:
+            passed = now - self.last
+            shown = left if self.shown is None else max(self.shown - passed, 0)
+            self.shown = shown + (left - shown) * min(passed / 2, 1)
+        self.last = now
+        return self.shown if now - self.start > 1 else None
+
+
 def serve():
     """Run one job for the FastZip window.
 
@@ -1406,7 +1661,7 @@ def serve():
         if not part:
             return
         request += part
-    job, cancel, last = json.loads(request), threading.Event(), 0.0
+    job, cancel, last, countdown = json.loads(request), threading.Event(), 0.0, _Countdown()
 
     def watch():
         try:
@@ -1422,20 +1677,22 @@ def serve():
         sys.stdout.write(json.dumps(message) + "\n")
         sys.stdout.flush()
 
-    def progress(done, total, name):
+    def progress(done, total, name, part=None, left=None):
         nonlocal last
         now = time.monotonic()
-        if now - last >= 0.05:
+        if now - last >= 0.05 and total:
             last = now
-            send(type="progress", done=done, total=total, name=clean(name))
+            part = done / total if part is None else part
+            send(type="progress", done=done, total=total, name=clean(name), part=part,
+                 left=countdown.update(part, left))
 
     threading.Thread(target=watch, daemon=True).start()
     try:
         if job["action"] == "create":
-            r = create(job["paths"], job["archive"], job["mode"], progress, cancel)
+            r = create(job["paths"], job["archive"], job["mode"], progress, cancel, job.get("rates"))
         elif job["action"] == "estimate":
-            r = estimate(job["paths"], lambda mode, seconds, saved: send(
-                type="estimate", mode=mode, seconds=seconds, saved=saved), cancel)
+            r = estimate(job["paths"], lambda mode, seconds, packed, saved, rates: send(
+                type="estimate", mode=mode, seconds=seconds, packed=packed, saved=saved, rates=rates), cancel)
         elif job["action"] == "extract":
             r = extract(job["archive"], job["folder"], progress, cancel)
         else:
@@ -1448,7 +1705,7 @@ def serve():
         send(type="error", message="There isn't enough free memory. Close some programs or use Instant.")
     except Exception as e:
         full = isinstance(e, OSError) and e.errno == 28
-        send(type="error", message="The disk is full." if full else clean(e) or type(e).__name__)
+        send(type="error", message="There is no space left on the disk." if full else clean(e) or type(e).__name__)
 
 
 def main():

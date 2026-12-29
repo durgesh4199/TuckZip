@@ -13,7 +13,7 @@ FastZip packs your files and folders into one smaller file, so they take less sp
 back up. It does the same job as WinRAR or 7-Zip, with a focus on speed: it uses all the cores of your
 processor at once.
 
-- **See it before you start.** Each level shows about how long it will take and how much space you'll save.
+- **See it before you start.** Each level shows about how long it will take and how much space you'll save, and FastZip checks that there is enough room on the drive.
 - **Four levels**, from the quickest result to the smallest file.
 - **Right-click to use it.** Compress files, or choose "Extract here" to unpack an archive without opening FastZip.
 - **Opens other archives too:** ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.

@@ -159,6 +159,7 @@ static class Installer
         ArchiveType.Register(Home);
         Shortcut.Create(StartMenu, App, Home);
         if (desktop) Shortcut.Create(Desktop, App, Home);
+        Shortcut.Refresh(App);
         using (var key = Registry.CurrentUser.CreateSubKey(UninstallKey))
         {
             var remove = "\"" + Path.Combine(Home, "Uninstall.exe") + "\"";
@@ -239,45 +240,6 @@ static class Installer
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-    }
-}
-
-static class Shortcut
-{
-    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
-    class ShellLink { }
-
-    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
-    interface IShellLinkW
-    {
-        void GetPath(IntPtr file, int size, IntPtr data, uint flags);
-        void GetIDList(out IntPtr list);
-        void SetIDList(IntPtr list);
-        void GetDescription(IntPtr text, int size);
-        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
-        void GetWorkingDirectory(IntPtr folder, int size);
-        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string folder);
-        void GetArguments(IntPtr arguments, int size);
-        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
-        void GetHotkey(out short key);
-        void SetHotkey(short key);
-        void GetShowCmd(out int command);
-        void SetShowCmd(int command);
-        void GetIconLocation(IntPtr path, int size, out int index);
-        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
-        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
-        void Resolve(IntPtr window, uint flags);
-        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string file);
-    }
-
-    public static void Create(string link, string target, string folder)
-    {
-        var shell = (IShellLinkW)new ShellLink();
-        shell.SetPath(target);
-        shell.SetWorkingDirectory(folder);
-        shell.SetDescription("Compress and extract files");
-        Directory.CreateDirectory(Path.GetDirectoryName(link));
-        ((IPersistFile)shell).Save(link, true);
     }
 }
 

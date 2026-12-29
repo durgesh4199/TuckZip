@@ -6,9 +6,11 @@ using System.Text.Json;
 
 namespace FastZip;
 
-record JobProgress(long Done, long Total, string Name);
+/// Part (0 to 1) is how far the work is, and Left the seconds it still takes, if that is known.
+record JobProgress(long Done, long Total, string Name, double Part, double? Left);
 record JobResult(string Path, int Files, long Original, long Packed, double Seconds, string[] Problems);
-record JobEstimate(string Mode, double Seconds, double Saved);
+/// Rates go back to the engine when it compresses the same files, so it knows what to expect.
+record JobEstimate(string Mode, double Seconds, long Packed, double Saved, JsonElement Rates);
 class EngineException(string message) : Exception(message);
 
 /// Runs fastzip.py as a hidden child process. The protocol is described in its serve().
@@ -64,10 +66,11 @@ static class Engine
                     switch (Text("type"))
                     {
                         case "progress":
-                            progress(new(Number("done"), Number("total"), Text("name")));
+                            progress(new(Number("done"), Number("total"), Text("name"), m.GetProperty("part").GetDouble(),
+                                m.GetProperty("left") is { ValueKind: JsonValueKind.Number } left ? left.GetDouble() : null));
                             break;
                         case "estimate":
-                            estimate?.Invoke(new(Text("mode"), m.GetProperty("seconds").GetDouble(), m.GetProperty("saved").GetDouble()));
+                            estimate?.Invoke(new(Text("mode"), m.GetProperty("seconds").GetDouble(), Number("packed"), m.GetProperty("saved").GetDouble(), m.GetProperty("rates").Clone()));
                             break;
                         case "done":
                             result = new(Text("path"), (int)Number("files"), Number("original"), Number("packed"),

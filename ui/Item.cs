@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace FastZip;
 
@@ -74,6 +75,19 @@ sealed class Item : INotifyPropertyChanged
     public void StopCounting() => stop.Cancel();
 }
 
+/// Free space on the drive that a file or folder is on, or would be on.
+static class Disk
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetDiskFreeSpaceEx(string folder, out ulong free, IntPtr total, IntPtr allFree);
+
+    /// Null if Windows can't tell, as with some network drives.
+    public static double? Free(string path) =>
+        Path.GetPathRoot(path) is { Length: > 0 } root && GetDiskFreeSpaceEx(root.TrimEnd('\\') + "\\", out var free, 0, 0) ? free : null;
+
+    public static string Name(string path) => Path.GetPathRoot(path)!.TrimEnd('\\');
+}
+
 static class Format
 {
     public static string Size(double bytes)
@@ -91,6 +105,20 @@ static class Format
         < 3570 => $"About {seconds / 60:0} min",
         _ => $"About {seconds / 3600:0.#} hours",
     };
+
+    /// Rounded more the longer it takes, so the text stays calm.
+    public static string Left(double seconds)
+    {
+        int tens = (int)Math.Round(seconds / 10) * 10, minutes = (int)Math.Round(seconds / 300) * 5;
+        return seconds switch
+        {
+            < 5 => "a few seconds left",
+            < 55 => $"about {Math.Round(seconds / 5) * 5:0} sec left",
+            < 595 => $"about {tens / 60} min{(tens % 60 > 0 ? $" {tens % 60} sec" : "")} left",
+            < 3450 => $"about {seconds / 60:0} min left",
+            _ => $"about {minutes / 60} hr{(minutes % 60 > 0 ? $" {minutes % 60} min" : "")} left",
+        };
+    }
 
     public static string Time(double seconds)
     {

@@ -69,6 +69,7 @@ def compile_setup(output, work, payload=None):
         "/resource:" + os.path.join(work, "types.txt") + ",types",
         *(["/resource:" + payload + ",payload"] if payload else []),
         os.path.join(work, "Version.cs"), os.path.join(HERE, "setup", "ArchiveType.cs"),
+        os.path.join(HERE, "setup", "Shortcut.cs"),
         os.path.join(HERE, "setup", "Setup.cs"))
 
 

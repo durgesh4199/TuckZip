@@ -192,6 +192,7 @@ record ReadyUpdate(string? Setup, string Home, string[] Names)
             {
                 key!.SetValue("DisplayVersion", version.ToString(2));
                 ArchiveType.Register(home);
+                Shortcut.Refresh(Path.Combine(home, "FastZip.exe"));
             }
         for (var i = 0; i < 20 && !Discard(Path.Combine(home, Old)); i++) await Task.Delay(500);     // the old FastZip is still closing
     }

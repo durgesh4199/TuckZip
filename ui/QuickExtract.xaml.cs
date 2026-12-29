@@ -53,11 +53,11 @@ public partial class QuickExtract : Window
     void OnProgress(JobProgress p)
     {
         if (job.IsCancellationRequested || p.Total <= 0) return;
-        var part = Math.Clamp((double)p.Done / p.Total, 0, 1);
+        var part = Math.Clamp(p.Part, 0, 1);
         Bar.Value = part;
         Taskbar.ProgressState = System.Windows.Shell.TaskbarItemProgressState.Normal;
         Taskbar.ProgressValue = part;
-        Detail.Text = $"{(int)(part * 100)}%  •  {Format.Size(p.Done)} of {Format.Size(p.Total)}";
+        Detail.Text = $"{(int)(part * 100)}%  •  {Format.Size(p.Done)} of {Format.Size(p.Total)}" + (p.Left is { } left ? $"  •  {Format.Left(left)}" : "");
     }
 
     void ShowEnd(string headline, string detail, string[] problems)

@@ -30,8 +30,9 @@ public partial class MainWindow : Window
     CancellationTokenSource? job;
     CancellationTokenSource? estimating;
     bool estimated;                                     // for what is in the list now
+    readonly Dictionary<string, JobEstimate> estimates = [];         // by level, for what is in the list now
     readonly string[] hints;                            // shown under the levels while the list is empty
-    bool closing;
+    bool closing, waiting;                              // waiting: the status area shows nothing but what to do next
     Update? update;
     ReadyUpdate? ready;                                 // once it is downloaded
 
@@ -301,7 +302,7 @@ public partial class MainWindow : Window
 
     async void OnCompress(object sender, RoutedEventArgs e)
     {
-        var mode = (LevelButtons.FirstOrDefault(b => b.IsChecked == true) ?? Balanced).Name.ToLowerInvariant();
+        var mode = Level;
         var standard = mode == "maximum" ? ".tar.xz" : ".tar.zst";       // the same file, by the name other programs know
         var first = items[0];
         var name = first.IsFolder ? Path.GetFileName(first.FullPath) : Path.GetFileNameWithoutExtension(first.FullPath);
@@ -317,8 +318,12 @@ public partial class MainWindow : Window
         var target = WithType(dialog.FileName, standard, saveAs == 1);
         if (File.Exists(target) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        var estimate = estimates.GetValueOrDefault(mode);
+        if (estimate != null && Disk.Free(target) is { } free && free < estimate.Packed * 1.03 && MessageBox.Show(this,
+                $"There may not be enough space on {Disk.Name(target)}\n\nThe archive needs about {Format.Size(estimate.Packed)}, and {Format.Size(free)} is free."
+                + "\n\nTry anyway?", "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         var paths = items.Select(i => i.FullPath).ToArray();
-        await Run("Compressing", new { action = "create", paths, archive = target, mode }, r =>
+        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates }, r =>
         {
             var saved = r.Original > 0 ? 100 * (1 - (double)r.Packed / r.Original) : 0;
             output = r.Path;
@@ -348,12 +353,31 @@ public partial class MainWindow : Window
     // -------------------------------------------------------------- estimates
 
     RadioButton[] LevelButtons => [Instant, Turbo, Balanced, Maximum];
+    string Level => (LevelButtons.FirstOrDefault(b => b.IsChecked == true) ?? Balanced).Name.ToLowerInvariant();
+
+    void OnLevel(object sender, RoutedEventArgs e)
+    {
+        if (waiting) ShowIdle();
+    }
+
+    /// Says how much space the archive needs, and how much there is where it goes unless the user picks another place.
+    void ShowSpace()
+    {
+        if (!estimates.TryGetValue(Level, out var e) || Disk.Free(items[0].FullPath) is not { } free) return;
+        var drive = Disk.Name(items[0].FullPath);
+        var fits = free >= e.Packed * 1.03;
+        Headline.Text = fits ? "Ready" : $"Not enough space on {drive}";
+        Detail.Text = $"The archive needs about {Format.Size(e.Packed)}, and {Format.Size(free)} is free on {drive}"
+            + (fits ? "" : "\nSave it on another drive, or free up some space.");
+    }
 
     /// Shows under each level how long it would take and what it would save.
     async void Estimate()
     {
         estimating?.Cancel();
         estimated = false;
+        estimates.Clear();
+        if (waiting) ShowIdle();
         var buttons = LevelButtons;
         for (var i = 0; i < buttons.Length; i++) buttons[i].Tag = items.Count == 0 ? hints[i] : "Estimating...";
         if (items.Count == 0 || job != null) return;    // Run starts it again when it is done
@@ -364,9 +388,11 @@ public partial class MainWindow : Window
             var paths = items.Select(i => i.FullPath).ToArray();
             await Engine.Run(new { action = "estimate", paths }, _ => { }, mine.Token, e =>
             {
-                if (!mine.IsCancellationRequested)
-                    buttons.First(b => b.Name.Equals(e.Mode, StringComparison.OrdinalIgnoreCase)).Tag =
-                        $"{Format.About(e.Seconds)}\n{(e.Saved < 1 ? "Same size" : $"{e.Saved:0}% smaller")}";
+                if (mine.IsCancellationRequested) return;
+                estimates[e.Mode] = e;
+                if (e.Mode == Level && waiting) ShowIdle();
+                buttons.First(b => b.Name.Equals(e.Mode, StringComparison.OrdinalIgnoreCase)).Tag =
+                    $"{Format.About(e.Seconds)}\n{(e.Saved < 1 ? "Same size" : $"{e.Saved:0}% smaller")}";
             });
             if (!mine.IsCancellationRequested) estimated = true;
         }
@@ -416,7 +442,7 @@ public partial class MainWindow : Window
     void OnProgress(JobProgress p)
     {
         if (job is not { IsCancellationRequested: false } || p.Total <= 0) return;
-        var part = Math.Clamp((double)p.Done / p.Total, 0, 1);
+        var part = Math.Clamp(p.Part, 0, 1);
         double now = clock.Elapsed.TotalSeconds, gap = now - lastTime;
         if (gap >= 0.4)
         {
@@ -430,7 +456,7 @@ public partial class MainWindow : Window
         Taskbar.ProgressValue = part;
         var facts = new List<string> { $"{percent}%" };
         if (speed > 0) facts.Add($"{Format.Size(speed)}/s");
-        if (speed > 0 && now > 1 && percent < 100) facts.Add($"{Format.Time((p.Total - p.Done) / speed)} remaining");
+        if (p.Left is { } left && percent < 100) facts.Add(Format.Left(left));
         facts.Add($"{Format.Size(p.Done)} of {Format.Size(p.Total)}");
         Headline.Text = string.Join("  •  ", facts);
         Detail.Text = p.Name == "" ? "Finishing..." : $"{verb}: {p.Name}";
@@ -463,10 +489,12 @@ public partial class MainWindow : Window
     void ShowIdle()
     {
         Set();
+        waiting = true;
         Headline.Text = "Ready";
         Detail.Text = CompressTab.IsChecked == true
             ? items.Count == 0 ? "Add files or a folder to begin." : "Choose a level, then press Compress."
             : archive == null ? "Choose an archive to begin." : "Press Extract to unpack it.";
+        if (CompressTab.IsChecked == true) ShowSpace();
     }
 
     void ShowEnd(bool ok, string headline, string detail, string[]? problems = null)
@@ -489,6 +517,7 @@ public partial class MainWindow : Window
     void Set(bool bar = false, bool cancel = false, bool icon = false, bool show = false)
     {
         static Visibility V(bool on) => on ? Visibility.Visible : Visibility.Collapsed;
+        waiting = false;
         Bar.Visibility = V(bar);
         CancelButton.Visibility = V(cancel);
         StatusIcon.Visibility = V(icon);
