@@ -4,7 +4,7 @@ Archives are named .fzip. Inside they are standard files made of independent chu
 every CPU thread can compress or decompress at once. Other programs open them by these names:
   instant, turbo, balanced  .tar.zst (Zstandard, with a "zstd seekable" table at the end)
   maximum                   .tar.xz  (LZMA2, one xz stream per chunk)
-It also unpacks ZIP, RAR, 7z, ISO, CAB and other tar, gz, xz, bz2 and zst files.
+It also makes ZIP files, and unpacks ZIP, RAR, 7z, ISO, CAB and other tar, gz, xz, bz2 and zst files.
 
     python fastzip.py c photos.fzip C:\\Photos --mode balanced
     python fastzip.py x photos.fzip -d D:\\Restore
@@ -90,6 +90,9 @@ MODES = {
         P.search_log: 4, P.min_match: 4, P.target_length: 16, **FAR}),
     "maximum": Mode(xz=True),
 }
+
+
+ZIP_LEVELS = {"instant": 1, "turbo": 3, "balanced": 6, "maximum": 9}
 
 
 class Cancelled(Exception):
@@ -776,8 +779,10 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, 
     """Compress files and folders into a new archive. `rates` can come from estimate().
     `recovery` adds data that can repair the archive if a small part of it gets damaged later."""
     mode_name, mode = mode, MODES[mode]
+    if archive.lower().endswith(".zip"):
+        return _create_zip(paths, archive, mode_name, progress, cancel or threading.Event(), leave_out)
     if not archive.lower().endswith((OWN_TYPE, mode.standard_type)):
-        raise ArchiveError(f"The archive name must end with {OWN_TYPE}, "
+        raise ArchiveError(f"The archive name must end with {OWN_TYPE} or .zip, "
                            f"or with {mode.standard_type} in the {mode_name} mode.")
     start = time.perf_counter()
     result = Result(archive)
@@ -822,6 +827,139 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, 
         if recovery:
             _add_recovery(partial, mode.xz, cancel,
                           lambda: progress(meter.total, meter.total, "adding recovery data", 1, None))
+        progress(meter.total, meter.total, "", 1, 0)
+        os.replace(partial, target)
+    finally:
+        meter.failed = True                      # stops threads that are still working
+        results.close()
+        pool.shutdown(wait=True, cancel_futures=True)
+        for file in big:
+            file.close()
+        if os.path.exists(partial):
+            os.remove(partial)
+    result.packed = os.path.getsize(target)
+    result.seconds = time.perf_counter() - start
+    return result
+
+
+def _multiply(a, b):
+    """Two polynomials the way CRC-32 sees them, modulo its own polynomial. `a` can't be 0."""
+    bit, product = 1 << 31, 0
+    while True:
+        if a & bit:
+            product ^= b
+            if not a & (bit - 1):
+                return product
+        bit >>= 1
+        b = b >> 1 ^ 0xEDB88320 if b & 1 else b >> 1
+
+
+def _join_crc(first, second, size):
+    """The CRC-32 of two pieces of data together. `size` is that of the second one."""
+    power, shift = 1 << 23, 1 << 31              # x to the 8th, for each byte, and x to the 0th
+    while size:
+        if size & 1:
+            shift = _multiply(power, shift)
+        power = _multiply(power, power)
+        size >>= 1
+    return _multiply(shift, first) ^ second
+
+
+def _pack_zip(chunk, level, meter):
+    """Read and compress the files in a chunk, each on its own. Runs in a worker thread."""
+    done, problems = [], []
+    reading, packing = _ChunkMeter(meter, chunk, chunk.reading), _ChunkMeter(meter, chunk, chunk.work - chunk.reading)
+    meter.begin(chunk)
+    for part in chunk.parts:
+        if isinstance(part, bytes):              # only a tar needs those
+            continue
+        source, name, st, start, length = part
+        meter.name = name
+        if isinstance(source, _BigFile):
+            data = source.read(start, length, reading)
+            if data is None:
+                continue
+            last = start + length == source.size
+        else:
+            try:
+                data = _read_whole(source, st.st_size)
+            except OSError as e:
+                problems.append(f"{name}: {e.strerror}")
+                continue
+            reading.tick(len(data) / 2)
+            last = True
+        # The pieces of a big file end at a whole byte, so that they can simply follow each other.
+        c = zlib.compressobj(0 if len(data) > 4096 and _looks_packed(data) else level, zlib.DEFLATED, -15)
+        view, packed = memoryview(data), []
+        for at in range(0, len(data), MB // 4):
+            packed.append(c.compress(view[at:at + MB // 4]))
+            packing.tick(len(view[at:at + MB // 4]) / 2)
+        packed.append(c.flush(zlib.Z_FINISH if last else zlib.Z_SYNC_FLUSH))
+        packed, method = b"".join(packed), zipfile.ZIP_DEFLATED
+        if start == 0 and last and len(packed) >= len(data):
+            packed, method = data, zipfile.ZIP_STORED
+        done.append((name, st, start, last, zlib.crc32(data), len(data), packed, method))
+    meter.end(chunk)
+    return done, problems
+
+
+def _create_zip(paths, archive, mode, progress, cancel, leave_out):
+    """create() for .zip. Python's zipfile module writes the headers, but it can't use several threads."""
+    start, result, target = time.perf_counter(), Result(archive), _long(archive)
+    partial = target + ".partial"
+    skip = {os.path.normcase(path) for path in (target, partial, *map(_long, leave_out))}
+    folders, files = _scan(paths, skip, result.problems, cancel)
+    if not folders and not files:
+        raise ArchiveError("Nothing to compress.")
+    workers, limit = _share_out(MODES["balanced"])
+    chunks, big = _plan(folders, files, limit)
+    meter = _Forecast(sum(f[2].st_size for f in files), progress, cancel, workers, _guess(MODES["balanced"]), False)
+    for chunk in chunks:
+        meter.add(chunk, min(workers, len(chunks)))
+    meter.complete = True
+    pool = ThreadPoolExecutor(workers)
+    results = _in_order(pool, workers, lambda chunk: _pack_zip(chunk, ZIP_LEVELS[mode], meter), chunks, meter)
+
+    def entry(name, st):
+        when = time.localtime(max(0, st.st_mtime))[:6]
+        info = zipfile.ZipInfo(name, min(max(when, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 58)))
+        info.header_offset = out.tell()
+        return info
+
+    def add(info):
+        z.filelist.append(info)
+        z.NameToInfo[info.filename] = info
+
+    try:
+        with open(partial, "w+b") as out, zipfile.ZipFile(out, "w") as z:
+            for _, name, st in folders:
+                info = entry(name + "/", st)
+                info.external_attr = 0x10        # a folder, in Windows
+                out.write(info.FileHeader(False))
+                add(info)
+            for done, problems in results:
+                result.problems += problems
+                for name, st, at, last, crc, size, packed, method in done:
+                    if at == 0:
+                        info, large = entry(name, st), max(st.st_size, size) >= 1 << 31
+                        info.compress_type, info.CRC, info.file_size, info.compress_size = method, crc, size, len(packed)
+                        out.write(info.FileHeader(large))
+                    else:
+                        info.CRC = _join_crc(info.CRC, crc, size)
+                        info.file_size += size
+                        info.compress_size += len(packed)
+                    out.write(packed)
+                    if last:
+                        if at:                   # only now is it known what the header should say
+                            end = out.tell()
+                            out.seek(info.header_offset)
+                            out.write(info.FileHeader(large))
+                            out.seek(end)
+                        add(info)
+                        result.files += 1
+                    result.original += size
+            z.start_dir, z._didModify = out.tell(), True         # it writes the list of files there
+        result.problems += [file.problem for file in big if file.problem]
         progress(meter.total, meter.total, "", 1, 0)
         os.replace(partial, target)
     finally:

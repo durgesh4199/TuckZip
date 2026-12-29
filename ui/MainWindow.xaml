@@ -184,8 +184,8 @@
         <StackPanel x:Name="SeparateArea" Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,10">
           <CheckBox x:Name="Recovery" Style="{StaticResource Check}" Content="Recovery data"
                     ToolTip="Makes the archive about 5% bigger. FastZip can then repair it if a small part gets damaged later"/>
-          <CheckBox x:Name="Standard" Style="{StaticResource Check}" Content="For PCs without FastZip" Margin="20,0,0,0" Visibility="Collapsed"
-                    ToolTip="Names them .tar.zst or .tar.xz, which other programs can open"/>
+          <CheckBox x:Name="Zip" Style="{StaticResource Check}" Content="Save as ZIP" Click="OnSeparate" Margin="20,0,0,0" Visibility="Collapsed"
+                    ToolTip="ZIP files open on any PC. They are bigger than .fzip files"/>
           <CheckBox x:Name="Separate" Style="{StaticResource Check}" Content="Separate archive for each" Margin="20,0,0,0" Visibility="Collapsed" Click="OnSeparate"
                     ToolTip="Makes one archive per folder or file in the list, instead of one with everything"/>
         </StackPanel>

@@ -17,6 +17,7 @@ processor at once.
 - **Four levels**, from the quickest result to the smallest file.
 - **Right-click to use it.** Compress files, or choose "Extract here" to unpack an archive without opening FastZip.
 - **Opens other archives too:** ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.
+- **Saves as ZIP too,** for people who don't have FastZip.
 - **One archive or many.** Pack everything together, or give each folder its own archive in one go.
 - **Helps when an archive is damaged.** It rescues the files that are still fine. Tick "Recovery data" when you make an archive, and small damage can be repaired.
 - **Works offline.** Your files stay on your PC.

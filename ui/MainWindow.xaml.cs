@@ -20,7 +20,7 @@ namespace FastZip;
 
 public partial class MainWindow : Window
 {
-    const string OwnType = ".fzip";
+    const string OwnType = ".fzip", ZipType = ".zip";
     static readonly string[] ArchiveTypes =
         [OwnType, ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".iso", ".cab"];
 
@@ -286,7 +286,8 @@ public partial class MainWindow : Window
         RemoveButton.IsEnabled = List.SelectedItems.Count > 0;
         CompressButton.IsEnabled = idle && items.Count > 0;
         Separate.Visibility = items.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-        Standard.Visibility = Each ? Visibility.Visible : Visibility.Collapsed;
+        Recovery.IsEnabled = !(Each && Zip.IsChecked == true);         // not possible in a ZIP file
+        Zip.Visibility = Each ? Visibility.Visible : Visibility.Collapsed;
         SeparateArea.IsEnabled = idle;
         CompressText.Text = Each ? $"Compress into {items.Count:N0} archives" : "Compress";
         ExtractButton.IsEnabled = TestButton.IsEnabled = idle && archive != null;
@@ -298,11 +299,11 @@ public partial class MainWindow : Window
     // ------------------------------------------------------------------- jobs
 
     /// The path to save to. An ending the user typed wins over the type picked in the dialog.
-    static string WithType(string path, string standard, bool own)
+    static string WithType(string path, string picked, string standard)
     {
-        if (path.EndsWith(standard, StringComparison.OrdinalIgnoreCase)) return path;
-        var typed = path.EndsWith(OwnType, StringComparison.OrdinalIgnoreCase);
-        return own ? typed ? path : path + OwnType : (typed ? path[..^OwnType.Length] : path) + standard;
+        bool Ends(string type) => path.EndsWith(type, StringComparison.OrdinalIgnoreCase);
+        if (Ends(picked) || Ends(standard) || Ends(ZipType)) return path;
+        return (Ends(OwnType) ? path[..^OwnType.Length] : path) + picked;
     }
 
     async void OnCompress(object sender, RoutedEventArgs e)
@@ -315,10 +316,10 @@ public partial class MainWindow : Window
         if (Each)
         {
             var place = new OpenFolderDialog { Title = $"Where to save the {items.Count} archives", InitialDirectory = Path.GetDirectoryName(first.FullPath) ?? "" };
-            if (place.ShowDialog(this) != true || !SpaceAt(place.FolderName, estimate)) return;
+            if (place.ShowDialog(this) != true || !SpaceAt(place.FolderName, estimate, Zip.IsChecked == true)) return;
             await Run("Compressing", new
             {
-                action = "create_each", paths, folder = place.FolderName, ending = Standard.IsChecked == true ? standard : OwnType,
+                action = "create_each", paths, folder = place.FolderName, ending = Zip.IsChecked == true ? ZipType : OwnType,
                 mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true, sizes = items.Select(i => i.Size).ToArray(),
             }, r => Packed(r, $"{r.Archives:N0} {(r.Archives == 1 ? "archive" : "archives")} made  •  ", $"Saved in {place.FolderName}"));
             return;
@@ -327,18 +328,19 @@ public partial class MainWindow : Window
         var dialog = new SaveFileDialog
         {
             Title = "Save archive as", FilterIndex = saveAs,
-            Filter = $"FastZip archive (*{OwnType})|*{OwnType}|For PCs without FastZip (*{standard})|*{standard}", OverwritePrompt = false, AddExtension = false,
+            Filter = $"FastZip archive (*{OwnType})|*{OwnType}|ZIP file, opens on any PC (*{ZipType})|*{ZipType}|Standard archive (*{standard})|*{standard}", OverwritePrompt = false, AddExtension = false,
             FileName = name is "" or null ? "archive" : name,
             InitialDirectory = Path.GetDirectoryName(first.FullPath) ?? "",
         };
         if (dialog.ShowDialog(this) != true) return;
         saveAs = dialog.FilterIndex;
-        var target = WithType(dialog.FileName, standard, saveAs == 1);
+        var target = WithType(dialog.FileName, saveAs == 2 ? ZipType : saveAs == 3 ? standard : OwnType, standard);
+        var zip = target.EndsWith(ZipType, StringComparison.OrdinalIgnoreCase);
         if (File.Exists(target) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        if (!SpaceAt(target, estimate)) return;
+        if (!SpaceAt(target, estimate, zip)) return;
         await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true },
-            r => Packed(r, "", $"Saved as {r.Path}"));
+            r => Packed(r, "", $"Saved as {r.Path}" + (zip && Recovery.IsChecked == true ? "\nWithout recovery data, as ZIP files can't have that." : "")));
     }
 
     /// Whether each item in the list gets its own archive.
@@ -350,12 +352,13 @@ public partial class MainWindow : Window
         if (waiting) ShowIdle();
     }
 
-    double Needed(JobEstimate e) => e.Packed * (Recovery.IsChecked == true ? 1.09 : 1.03);
+    /// The estimates are for .fzip. A ZIP file is usually bigger.
+    double Needed(JobEstimate e, bool zip) => e.Packed * (zip ? 1.2 : Recovery.IsChecked == true ? 1.09 : 1.03);
 
     /// False if there may not be enough space and the user doesn't want to try.
-    bool SpaceAt(string target, JobEstimate? estimate) =>
-        estimate == null || Disk.Free(target) is not { } free || free >= Needed(estimate) || MessageBox.Show(this,
-            $"There may not be enough space on {Disk.Name(target)}\n\nThis needs about {Format.Size(Needed(estimate))}, and {Format.Size(free)} is free."
+    bool SpaceAt(string target, JobEstimate? estimate, bool zip) =>
+        estimate == null || Disk.Free(target) is not { } free || free >= Needed(estimate, zip) || MessageBox.Show(this,
+            $"There may not be enough space on {Disk.Name(target)}\n\nThis needs about {Format.Size(Needed(estimate, zip))}, and {Format.Size(free)} is free."
             + "\n\nTry anyway?", "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
 
     (string, string) Packed(JobResult r, string start, string where)

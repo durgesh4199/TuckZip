@@ -244,6 +244,25 @@ class FastZipTests(unittest.TestCase):
                     with self.assertRaises(fz.Damaged):
                         fz.test(self.zst)
 
+    def test_makes_zip(self):
+        self.sample()
+        path = os.path.join(self.dir, "z.zip")
+        for mode in fz.MODES:
+            with self.subTest(mode):
+                made = fz.create([self.src], path, mode)
+                with zipfile.ZipFile(path) as z:         # someone else's opinion
+                    self.assertIsNone(z.testzip())
+                    self.assertIn("src/empty folder/", z.namelist())
+                out = fz.extract(path, os.path.join(self.dir, "out"))
+                self.assertEqual(made.problems + out.problems, [])
+                self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
+
+    def test_join_crc(self):
+        data = random.Random(4).randbytes(100_000)
+        for cut in (0, 1, 777, 99_999, 100_000):
+            a, b = data[:cut], data[cut:]
+            self.assertEqual(fz._join_crc(fz.zlib.crc32(a), fz.zlib.crc32(b), len(b)), fz.zlib.crc32(data))
+
     def test_cancel_keeps_existing_archive(self):
         self.put("a.bin", bytes(5 * fz.MB))
         with open(self.zst, "wb") as f:
