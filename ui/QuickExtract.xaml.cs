@@ -5,9 +5,9 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 
-namespace FastZip;
+namespace TuckZip;
 
-/// "Extract here": unpacks next to the archive without opening FastZip. This small window
+/// "Extract here": unpacks next to the archive without opening TuckZip. This small window
 /// only appears if that takes a moment, or if something went wrong.
 public partial class QuickExtract : Window
 {
@@ -40,7 +40,7 @@ public partial class QuickExtract : Window
         try
         {
             var result = await work;
-            var helper = Path.Combine(AppContext.BaseDirectory, "FastZipHere.exe");
+            var helper = Path.Combine(AppContext.BaseDirectory, "TuckZipHere.exe");
             try { Process.Start(new ProcessStartInfo(helper) { ArgumentList = { "--show", result.Path } })?.Dispose(); }
             catch (Win32Exception) { }                  // it only highlights the new folder
             if (result.Problems.Length + result.Warnings.Length == 0 && !result.Repaired) return true;

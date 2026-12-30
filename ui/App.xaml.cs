@@ -1,7 +1,7 @@
 using System.IO;
 using System.Windows;
 
-namespace FastZip;
+namespace TuckZip;
 
 public partial class App : Application
 {

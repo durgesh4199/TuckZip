@@ -1,5 +1,5 @@
-"""Build the native parts, next to this file: FastZipHere.exe, which does "Extract here" for small archives,
-and the Windows 11 right-click entry, FastZipMenu.dll and FastZipMenu.msix.
+"""Build the native parts, next to this file: TuckZipHere.exe, which does "Extract here" for small archives,
+and the Windows 11 right-click entry, TuckZipMenu.dll and TuckZipMenu.msix.
 
     python make_menu.py <empty folder for temporary files>
 
@@ -17,8 +17,8 @@ import zipfile
 import menu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CLASS = "7c0f1f0e-6b0a-4c55-9d3b-2f7a5e9c41d8"          # FastZip's own id for this menu entry; never change it
-VERSION = "2.7.0"           # of the package, not the app: raise it when shell/AppxManifest.xml changes
+CLASS = "19cb405c-df12-4eca-932a-e8d872fb1450"          # TuckZip's own id for this menu entry; never change it
+VERSION = "5.0.0"           # of the package, not the app: raise it when shell/AppxManifest.xml changes
 X86 = os.environ["ProgramFiles(x86)"]
 
 
@@ -30,16 +30,16 @@ def run(command, **options):
 
 
 def app_version():
-    """Such as 4.0."""
-    with open(os.path.join(HERE, "ui", "FastZip.csproj"), encoding="utf-8-sig") as f:
+    """Such as 5.0."""
+    with open(os.path.join(HERE, "ui", "TuckZip.csproj"), encoding="utf-8-sig") as f:
         return re.search(r"<Version>(\d+\.\d+)\.0</Version>", f.read())[1]
 
 
 def details(name, about):
     """What Windows shows under Properties, Details."""
     version = app_version() + ".0.0"
-    texts = {"CompanyName": "FastZip", "FileDescription": about, "FileVersion": version, "InternalName": name,
-             "OriginalFilename": name, "ProductName": "FastZip", "ProductVersion": version,
+    texts = {"CompanyName": "TuckZip", "FileDescription": about, "FileVersion": version, "InternalName": name,
+             "OriginalFilename": name, "ProductName": "TuckZip", "ProductVersion": version,
              "LegalCopyright": "MIT License"}
     return ('1 VERSIONINFO FILEVERSION {0} PRODUCTVERSION {0} FILEOS 0x40004L FILETYPE 1L\nBEGIN\n'
             'BLOCK "StringFileInfo"\nBEGIN\nBLOCK "040904b0"\nBEGIN\n{1}END\nEND\n'
@@ -49,7 +49,7 @@ def details(name, about):
 
 def logo():
     """The largest picture in the app's icon, which is a PNG."""
-    with open(os.path.join(HERE, "ui", "FastZip.ico"), "rb") as f:
+    with open(os.path.join(HERE, "ui", "TuckZip.ico"), "rb") as f:
         data = f.read()
     pictures = [struct.unpack_from("<BBBBHHII", data, 6 + 16 * i) for i in range(struct.unpack_from("<H", data, 4)[0])]
     size, start = max(p[6:8] for p in pictures if data[p[7]:p[7] + 4] == b"\x89PNG")
@@ -77,16 +77,16 @@ def build(work):
         f.write("EXPORTS\n DllGetClassObject PRIVATE\n DllCanUnloadNow PRIVATE\n")
     with open(os.path.join(work, "build.cmd"), "w") as f:
         f.write(f'@call "{vs}\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul || exit /b 1\n'
-                f'@cl /nologo /std:c++17 /O1 /W4 /MT /EHsc /LD /utf-8 /I. "{HERE}\\shell\\FastZipMenu.cpp" '
-                '/Fe:FastZipMenu.dll /link /DEF:menu.def /Brepro ole32.lib shell32.lib shlwapi.lib user32.lib '
+                f'@cl /nologo /std:c++17 /O1 /W4 /MT /EHsc /LD /utf-8 /I. "{HERE}\\shell\\TuckZipMenu.cpp" '
+                '/Fe:TuckZipMenu.dll /link /DEF:menu.def /Brepro ole32.lib shell32.lib shlwapi.lib user32.lib '
                 '|| exit /b 1\n'
                 f'@rc /nologo /fo here.res here.rc || exit /b 1\n'
-                f'@cl /nologo /std:c++17 /O2 /W4 /MT /EHsc /utf-8 "{HERE}\\shell\\FastZipHere.cpp" here.res '
-                '/Fe:FastZipHere.exe /link /SUBSYSTEM:WINDOWS /Brepro ole32.lib oleaut32.lib shell32.lib shlwapi.lib user32.lib\n')
+                f'@cl /nologo /std:c++17 /O2 /W4 /MT /EHsc /utf-8 "{HERE}\\shell\\TuckZipHere.cpp" here.res '
+                '/Fe:TuckZipHere.exe /link /SUBSYSTEM:WINDOWS /Brepro ole32.lib oleaut32.lib shell32.lib shlwapi.lib user32.lib\n')
     with open(os.path.join(work, "here.rc"), "w", encoding="utf-8") as f:
-        for number, icon in ((1, ("ui", "FastZip.ico")), (2, ("shell", "Archive.ico"))):       # 2 is for archives
+        for number, icon in ((1, ("ui", "TuckZip.ico")), (2, ("shell", "Archive.ico"))):       # 2 is for archives
             f.write('%d ICON "%s"\n' % (number, os.path.join(HERE, *icon).replace("\\", "\\\\")))
-        f.write(details("FastZipHere.exe", "FastZip Extract Here"))
+        f.write(details("TuckZipHere.exe", "TuckZip Extract Here"))
     print(run(["cmd", "/d", "/c", ".\\build.cmd"], cwd=work).strip())
 
     package = os.path.join(work, "package")
@@ -98,8 +98,8 @@ def build(work):
     with open(os.path.join(package, "logo.png"), "wb") as f:
         f.write(logo())
     tool = sorted(glob.glob(os.path.join(X86, "Windows Kits", "10", "bin", "10.*", "x64", "makeappx.exe")))[-1]
-    run([tool, "pack", "/o", "/nv", "/d", package, "/p", os.path.join(work, "FastZipMenu.msix")])
-    for name in menu.NEW_MENU + ("FastZipHere.exe",):
+    run([tool, "pack", "/o", "/nv", "/d", package, "/p", os.path.join(work, "TuckZipMenu.msix")])
+    for name in menu.NEW_MENU + ("TuckZipHere.exe",):
         # A different package needs an administrator to install it, so only replace it if it really changed.
         if not name.endswith(".msix") or contents(os.path.join(work, name)) != contents(os.path.join(HERE, name)):
             shutil.copy2(os.path.join(work, name), HERE)

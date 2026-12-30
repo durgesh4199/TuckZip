@@ -3,9 +3,9 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 
-/// Shortcuts that carry FastZip's own id. The taskbar goes by that id, so it shows the icon of the shortcut
+/// Shortcuts that carry TuckZip's own id. The taskbar goes by that id, so it shows the icon of the shortcut
 /// or the window, and not one it remembers for the program file from before an update.
-/// The setup uses this, and FastZip after a small update.
+/// The setup uses this, and TuckZip after a small update.
 static class Shortcut
 {
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
@@ -56,7 +56,7 @@ static class Shortcut
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     static extern void SHChangeNotify(int what, uint flags, string item, IntPtr other);
 
-    const string Id = "durgesh4199.FastZip";
+    const string Id = "durgesh4199.TuckZip";
 
     [DllImport("shell32.dll", PreserveSig = false)]
     static extern void SHGetPropertyStoreForWindow(IntPtr window, ref Guid type, out IPropertyStore store);
@@ -90,7 +90,7 @@ static class Shortcut
         foreach (var folder in new[] { Environment.GetFolderPath(Environment.SpecialFolder.Programs),
                                        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), pinned })
         {
-            var link = Path.Combine(folder, "FastZip.lnk");
+            var link = Path.Combine(folder, "TuckZip.lnk");
             try
             {
                 if (File.Exists(link) && string.Equals(Target(link), target, StringComparison.OrdinalIgnoreCase))

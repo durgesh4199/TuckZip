@@ -5,8 +5,8 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>4.1.0</Version>
-    <ApplicationIcon>FastZip.ico</ApplicationIcon>
+    <Version>5.0.0</Version>
+    <ApplicationIcon>TuckZip.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
@@ -17,6 +17,6 @@
   <ItemGroup>
     <Compile Include="..\setup\ArchiveType.cs" Link="ArchiveType.cs" />
     <Compile Include="..\setup\Shortcut.cs" Link="Shortcut.cs" />
-    <Resource Include="FastZip.ico" />
+    <Resource Include="TuckZip.ico" />
   </ItemGroup>
 </Project>

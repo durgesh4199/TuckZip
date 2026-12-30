@@ -1,6 +1,6 @@
-"""Add or remove the FastZip entries in File Explorer, for this user only.
+"""Add or remove the TuckZip entries in File Explorer, for this user only.
 
-"Compress with FastZip" appears on files and folders, "Extract with FastZip" on archives.
+"Compress with TuckZip" appears on files and folders, "Extract with TuckZip" on archives.
 
     python menu.py install
     python menu.py remove
@@ -14,21 +14,21 @@ import sys
 import winreg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOME = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "FastZip")
-NEW_MENU = ("FastZipMenu.dll", "FastZipMenu.msix")      # for the main right-click menu in Windows 11
-FILES = ("FastZip.exe", "FastZipHere.exe", "fastzip.py", "menu.py") + NEW_MENU
-MADE = ("python.txt", "app.pyw", "FastZipMenu.old")      # written at install; the first version's window
-COMPRESS = r"Software\Classes\AllFilesystemObjects\shell\FastZip"     # files and folders
+HOME = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "TuckZip")
+NEW_MENU = ("TuckZipMenu.dll", "TuckZipMenu.msix")      # for the main right-click menu in Windows 11
+FILES = ("TuckZip.exe", "TuckZipHere.exe", "tuckzip.py", "menu.py") + NEW_MENU
+MADE = ("python.txt", "app.pyw", "TuckZipMenu.old")      # written at install; the first version's window
+COMPRESS = r"Software\Classes\AllFilesystemObjects\shell\TuckZip"     # files and folders
 BY_TYPE = r"Software\Classes\SystemFileAssociations"
 # Explorer only looks at the last part of a name, so .tar.gz is listed as .gz.
 TYPES = (".fzip", ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2",
          ".iso", ".cab")
 
-# FastZip's own file type, which gets its icon and opens in it. Not .zst or .xz: Windows opens those itself,
+# TuckZip's own file type, which gets its icon and opens in it. Not .zst or .xz: Windows opens those itself,
 # and a second app for them gives them a blank icon until the user chooses one.
 CLASSES = "Software\\Classes\\"
 MADE_TYPES = (".fzip",)
-ARCHIVE = "FastZip.Archive"
+ARCHIVE = "TuckZip.Archive"
 # The part of Windows 11 that shows .tar.zst files as folders. setup/ArchiveType.cs does the same.
 FOLDER = "{0C1FD748-B888-443D-9EC3-AD7E22D48808}"
 OPEN_FOLDER = "{11dbb47c-a525-400b-9e80-a54615a090c0}"
@@ -59,13 +59,13 @@ def delete_key(key, only_if_empty=False):
 
 def add_types(app):
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLASSES + ARCHIVE) as k:
-        winreg.SetValue(k, None, winreg.REG_SZ, "FastZip archive")
-        winreg.SetValue(k, "DefaultIcon", winreg.REG_SZ, f'"{os.path.join(HOME, "FastZipHere.exe")}",-2')
+        winreg.SetValue(k, None, winreg.REG_SZ, "TuckZip archive")
+        winreg.SetValue(k, "DefaultIcon", winreg.REG_SZ, f'"{os.path.join(HOME, "TuckZipHere.exe")}",-2')
         winreg.SetValue(k, r"shell\open\command", winreg.REG_SZ, f'"{app}" "%1"')
         try:
             winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "CLSID\\" + FOLDER))
         except FileNotFoundError:
-            pass                                            # older Windows: open it in FastZip
+            pass                                            # older Windows: open it in TuckZip
         else:
             winreg.SetValue(k, "CLSID", winreg.REG_SZ, FOLDER)
             with winreg.CreateKey(k, r"shell\open\command") as command:
@@ -98,14 +98,14 @@ def package(script):
     done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command",
                            "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; " + script],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                          env=dict(os.environ, FASTZIP_HOME=HOME))
+                          env=dict(os.environ, TUCKZIP_HOME=HOME))
     if done.returncode:
         print(done.stderr.strip())
     return done.returncode == 0
 
 
 def remove_package():
-    package("Get-AppxPackage FastZip.Menu | Remove-AppxPackage")
+    package("Get-AppxPackage TuckZip.Menu | Remove-AppxPackage")
 
 
 def same(name):
@@ -114,40 +114,40 @@ def same(name):
 
 
 def has_package():
-    return package("if (-not (Get-AppxPackage FastZip.Menu)) { exit 1 }")
+    return package("if (-not (Get-AppxPackage TuckZip.Menu)) { exit 1 }")
 
 
 def add_package():
-    return package('Add-AppxPackage -Path "$env:FASTZIP_HOME\\FastZipMenu.msix" '
-                   '-ExternalLocation $env:FASTZIP_HOME -AllowUnsigned')
+    return package('Add-AppxPackage -Path "$env:TUCKZIP_HOME\\TuckZipMenu.msix" '
+                   '-ExternalLocation $env:TUCKZIP_HOME -AllowUnsigned')
 
 
 def install():
-    app = os.path.join(HOME, "FastZip.exe")
+    app = os.path.join(HOME, "TuckZip.exe")
     os.makedirs(HOME, exist_ok=True)
     # Adding the package needs an administrator until it is signed, so keep it unless the package itself changed.
     names = [name for name in FILES if not same(name)]
-    if "FastZipMenu.msix" in names:
+    if "TuckZipMenu.msix" in names:
         remove_package()
-    used, aside = os.path.join(HOME, "FastZipMenu.dll"), os.path.join(HOME, "FastZipMenu.old")
-    if "FastZipMenu.dll" in names and os.path.exists(used):
+    used, aside = os.path.join(HOME, "TuckZipMenu.dll"), os.path.join(HOME, "TuckZipMenu.old")
+    if "TuckZipMenu.dll" in names and os.path.exists(used):
         os.replace(used, aside)             # Windows may have it loaded: that allows a new name, not a new content
     if os.path.normcase(HERE) != os.path.normcase(HOME):
         try:
             for name in names:
                 shutil.copy2(os.path.join(HERE, name), HOME)
         except PermissionError:
-            sys.exit("Error: close FastZip first, then run this again.")
+            sys.exit("Error: close TuckZip first, then run this again.")
     old = os.path.join(HOME, "app.pyw")
     if os.path.exists(old):
         os.remove(old)
     with open(os.path.join(HOME, "python.txt"), "w", encoding="utf-8") as f:
         f.write(sys.executable)             # the engine runs on this Python
-    add_entry(COMPRESS, "Compress with FastZip", f'"{app}" --compress "%1"', app)
+    add_entry(COMPRESS, "Compress with TuckZip", f'"{app}" --compress "%1"', app)
     for ext in TYPES:
-        add_entry(rf"{BY_TYPE}\{ext}\shell\FastZipExtractHere", "Extract here with FastZip",
-                  f'"{os.path.join(HOME, "FastZipHere.exe")}" "%1"', app, single=True)
-        add_entry(rf"{BY_TYPE}\{ext}\shell\FastZipExtract", "Extract with FastZip...",
+        add_entry(rf"{BY_TYPE}\{ext}\shell\TuckZipExtractHere", "Extract here with TuckZip",
+                  f'"{os.path.join(HOME, "TuckZipHere.exe")}" "%1"', app, single=True)
+        add_entry(rf"{BY_TYPE}\{ext}\shell\TuckZipExtract", "Extract with TuckZip...",
                   f'"{app}" --extract "%1"', app, single=True)
     add_types(app)
     try:
@@ -167,7 +167,7 @@ def remove():
     remove_types()
     for ext in TYPES:
         parent = rf"{BY_TYPE}\{ext}"
-        for name in ("FastZipExtract", "FastZipExtractHere"):
+        for name in ("TuckZipExtract", "TuckZipExtractHere"):
             delete_key(rf"{parent}\shell\{name}\command")
             delete_key(rf"{parent}\shell\{name}")
         delete_key(parent + r"\shell", only_if_empty=True)     # other programs may use these

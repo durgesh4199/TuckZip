@@ -3,14 +3,15 @@ using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
-/// FastZip's own file type, .fzip. Not .zst or .xz: Windows opens those itself, and a second app for them
+/// TuckZip's own file type, .fzip. Not .zst or .xz: Windows opens those itself, and a second app for them
 /// gives them a blank icon until the user chooses one.
 /// Also .001, the first part of a split archive, if no other program opens that.
-/// The setup uses this, and FastZip after a small update. menu.py does the same for .fzip.
+/// The setup uses this, and TuckZip after a small update. menu.py does the same for .fzip.
 static class ArchiveType
 {
-    public const string Classes = @"Software\Classes\", Name = "FastZip.Archive", Ending = ".fzip";
-    const string Part = "FastZip.Part", PartEnding = ".001";
+    public const string Classes = @"Software\Classes\", Name = "TuckZip.Archive", Ending = ".fzip";
+    const string Part = "TuckZip.Part", PartEnding = ".001";
+    const string OldName = "FastZip.Archive", OldPart = "FastZip.Part";         // from when TuckZip was called FastZip
 
     // The part of Windows 11 that shows .tar.zst files as folders. It goes by what is in a file, not by its name.
     const string Folder = "{0C1FD748-B888-443D-9EC3-AD7E22D48808}";
@@ -25,9 +26,9 @@ static class ArchiveType
         using (var key = Registry.ClassesRoot.OpenSubKey(@"CLSID\" + Folder + @"\InProcServer32")) folders = key != null;
         using (var type = Registry.CurrentUser.CreateSubKey(Classes + Name))
         {
-            type.SetValue("", "FastZip archive");
+            type.SetValue("", "TuckZip archive");
             using (var icon = type.CreateSubKey("DefaultIcon"))
-                icon.SetValue("", "\"" + Path.Combine(home, "FastZipHere.exe") + "\",-2");
+                icon.SetValue("", "\"" + Path.Combine(home, "TuckZipHere.exe") + "\",-2");
             using (var open = type.CreateSubKey(@"shell\open\command"))
                 if (folders)
                 {
@@ -35,28 +36,34 @@ static class ArchiveType
                     open.SetValue("", @"%SystemRoot%\Explorer.exe /idlist,%I,%L", RegistryValueKind.ExpandString);
                     open.SetValue("DelegateExecute", OpenFolder);
                 }
-                else                            // older Windows: open it in FastZip
+                else                            // older Windows: open it in TuckZip
                 {
                     type.DeleteSubKeyTree("CLSID", false);
-                    open.SetValue("", "\"" + Path.Combine(home, "FastZip.exe") + "\" \"%1\"");
+                    open.SetValue("", "\"" + Path.Combine(home, "TuckZip.exe") + "\" \"%1\"");
                     open.DeleteValue("DelegateExecute", false);
                 }
         }
         using (var key = Registry.CurrentUser.CreateSubKey(Classes + Ending))
-            if (string.IsNullOrEmpty(key.GetValue("") as string)) key.SetValue("", Name);       // or another app has it
+            if (IsFree(key, OldName)) key.SetValue("", Name);       // or another app has it
         using (var type = Registry.CurrentUser.CreateSubKey(Classes + Part))
         {
             type.SetValue("", "First part of an archive");
             using (var icon = type.CreateSubKey("DefaultIcon"))
-                icon.SetValue("", "\"" + Path.Combine(home, "FastZipHere.exe") + "\",-2");
+                icon.SetValue("", "\"" + Path.Combine(home, "TuckZipHere.exe") + "\",-2");
             using (var open = type.CreateSubKey(@"shell\open\command"))
-                open.SetValue("", "\"" + Path.Combine(home, "FastZip.exe") + "\" \"%1\"");
+                open.SetValue("", "\"" + Path.Combine(home, "TuckZip.exe") + "\" \"%1\"");
         }
         bool taken;
-        using (var key = Registry.ClassesRoot.OpenSubKey(PartEnding)) taken = key != null && !string.IsNullOrEmpty(key.GetValue("") as string);
+        using (var key = Registry.ClassesRoot.OpenSubKey(PartEnding)) taken = key != null && !IsFree(key, OldPart);
         if (!taken)
             using (var key = Registry.CurrentUser.CreateSubKey(Classes + PartEnding)) key.SetValue("", Part);
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    static bool IsFree(RegistryKey ending, string old)
+    {
+        var type = ending.GetValue("") as string;
+        return string.IsNullOrEmpty(type) || type == old;
     }
 
     public static void Remove()

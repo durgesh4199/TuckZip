@@ -1,4 +1,4 @@
-"""FastZip engine and command line.
+"""TuckZip engine and command line.
 
 Archives are named .fzip. Inside they are standard files made of independent chunks, so
 every CPU thread can compress or decompress at once. Other programs open them by these names:
@@ -6,9 +6,9 @@ every CPU thread can compress or decompress at once. Other programs open them by
   maximum                   .tar.xz  (LZMA2, one xz stream per chunk)
 It also makes ZIP files, and unpacks ZIP, RAR, 7z, ISO, CAB and other tar, gz, xz, bz2 and zst files.
 
-    python fastzip.py c photos.fzip C:\\Photos --mode balanced
-    python fastzip.py x photos.fzip -d D:\\Restore
-    python fastzip.py t photos.fzip
+    python tuckzip.py c photos.fzip C:\\Photos --mode balanced
+    python tuckzip.py x photos.fzip -d D:\\Restore
+    python tuckzip.py t photos.fzip
 """
 import argparse
 import array
@@ -66,7 +66,7 @@ VIA_WINDOWS = ((0, b"Rar!\x1a\x07"), (0, b"7z\xbc\xaf\x27\x1c"), (0, b"MSCF"), (
 SINGLE = ((b"\x1f\x8b", gzip.open), (b"BZh", bz2.open), (b"\xfd7zXZ\0", lzma.open),
           (b"\x28\xb5\x2f\xfd", zstd.open))
 UNRAR = os.path.join(os.environ.get("ProgramFiles", ""), "WinRAR", "UnRAR.exe")
-LOCKED = "This archive has a password. FastZip can only open those in FZIP and ZIP files."
+LOCKED = "This archive has a password. TuckZip can only open those in FZIP and ZIP files."
 BINARY = getattr(os, "O_BINARY", 0)
 P = zstd.CompressionParameter
 
@@ -1357,7 +1357,7 @@ WIDEST = 32 * MB                                 # of a row
 PART = 16 * MB                                   # what goes into one frame or stream
 PIECE = 65536                                    # see _xz_stored
 HEAD = struct.Struct("<16sQIIII")                # RECOVERY, archive size, block size, rows, widest row, xz or not
-RECOVERY = b"FastZip recovery"
+RECOVERY = b"FastZip recovery"          # TuckZip's first name; archives have it, so it stays
 HEAD_SIZE = HEAD.size + 4
 
 
@@ -1570,7 +1570,7 @@ class _Mended:
 # no nonce is used twice with one. The tags reveal any change, and pieces that were moved or cut off.
 # ZIP files use what WinZip came up with, as that is what other programs can open.
 
-LOCK = b"FastZip locked 1"
+LOCK = b"FastZip locked 1"              # as above
 LOCK_HEAD = struct.Struct("<16s16s8sIQ")         # LOCK, salt, check, rounds, size of what is inside
 LOCK_SIZE = LOCK_HEAD.size + 4
 ROUNDS = 600_000                                 # so that trying many passwords takes long
@@ -2655,7 +2655,7 @@ def _walk_windows(paths, writer, progress, cancel, password=None):
             if "crypt" in why:
                 raise ArchiveError(LOCKED)
             if "support" in why:
-                raise Unsupported("The archive is damaged, or uses a feature FastZip can't open.")
+                raise Unsupported("The archive is damaged, or uses a feature TuckZip can't open.")
             raise ArchiveError("The archive is damaged or incomplete.")
         progress(min(lib.archive_filter_bytes(a, -1), total), total, name)
         return code
@@ -2781,7 +2781,7 @@ def _process(archive, writer, result, progress, cancel, password=None):
             # Discs of a newer kind (UDF) say so in one of the first sectors. libarchive can't read
             # those, and would only show the older list of files that some have as well.
             if any(start[at:at + 4] == b"NSR0" for at in range(32769, len(start), 2048)):
-                raise ArchiveError("FastZip can't open this kind of disc image. "
+                raise ArchiveError("TuckZip can't open this kind of disc image. "
                                    "Double-click it, and Windows opens it as a drive.")
             if any(start[at:at + len(magic)] == magic for at, magic in VIA_WINDOWS):
                 volumes = parts or _volumes(archive)
@@ -2795,7 +2795,7 @@ def _process(archive, writer, result, progress, cancel, password=None):
                     if not start.startswith(b"Rar!") or not os.path.exists(UNRAR):
                         raise
                 if parts or not writer.everything:
-                    raise ArchiveError("FastZip can only extract all of this RAR file at once.")
+                    raise ArchiveError("TuckZip can only extract all of this RAR file at once.")
                 return _walk_unrar(archive, volumes, writer, result, progress, cancel)
             unpack = next((u for magic, u in SINGLE if start.startswith(magic)), None)
             # is_zipfile() looks at the end, so it also likes a tar that has a zip as its last file.
@@ -2864,7 +2864,7 @@ def _process(archive, writer, result, progress, cancel, password=None):
                                                    "this point is missing")
     except (tarfile.TarError, zipfile.BadZipFile, gzip.BadGzipFile, zstd.ZstdError, lzma.LZMAError,
             zlib.error, EOFError, NotImplementedError) as e:
-        raise ArchiveError("Can't read this file. It is damaged, or not a type FastZip opens."
+        raise ArchiveError("Can't read this file. It is damaged, or not a type TuckZip opens."
                            + (ALL_PARTS if parts else "")) from e
     except Damaged as e:
         if parts:
@@ -2976,7 +2976,7 @@ def scan(archive, progress=_no_progress, cancel=None, huge=False, password=None)
     tool = _defender()
     if not tool:
         raise ArchiveError(failed)
-    folder = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "FastZip-scan-" + os.urandom(8).hex())
+    folder = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "TuckZip-scan-" + os.urandom(8).hex())
     os.mkdir(folder)
     try:
         result = extract(archive, folder, lambda done, total, name, part=None, left=None: progress(
@@ -3067,7 +3067,7 @@ class _Countdown:
 
 
 def serve():
-    """Run one job for the FastZip window.
+    """Run one job for the TuckZip window.
 
     Reads one line of JSON from stdin, then writes JSON lines to stdout. Anything
     more on stdin, or stdin closing because the window is gone, cancels the job.
@@ -3144,7 +3144,7 @@ def serve():
 def main():
     if sys.argv[1:] == ["serve"]:
         return serve()
-    ap = argparse.ArgumentParser(prog="fastzip", description="Fast multi-threaded archiver")
+    ap = argparse.ArgumentParser(prog="tuckzip", description="Fast multi-threaded archiver")
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("c", help="compress")
     c.add_argument("archive")

@@ -5,7 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 
-namespace FastZip;
+namespace TuckZip;
 
 /// Part (0 to 1) is how far the work is, and Left the seconds it still takes, if that is known.
 record JobProgress(long Done, long Total, string Name, double Part, double? Left);
@@ -19,7 +19,7 @@ class HugeException(string message) : EngineException(message);
 /// The archive needs a password, or got a wrong one.
 class LockedException(bool wrong) : EngineException("The archive needs a password.") { public bool Wrong => wrong; }
 
-/// Runs fastzip.py as a hidden child process. The protocol is described in its serve().
+/// Runs tuckzip.py as a hidden child process. The protocol is described in its serve().
 static class Engine
 {
     /// Like Run, for jobs that may need an answer from the user before they can go on.
@@ -33,7 +33,7 @@ static class Engine
             {
                 var text = e.Message + "\n\nOnly go on if you trust where it came from. Unpack it anyway?";
                 owner.Show();                               // a question needs a window to belong to
-                if (MessageBox.Show(owner, text, "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                if (MessageBox.Show(owner, text, "TuckZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
                     != MessageBoxResult.Yes) throw new EngineException("You chose not to unpack it, so nothing was saved.");
                 request["huge"] = true;
             }
@@ -56,7 +56,7 @@ static class Engine
             : File.Exists(chosen) ? File.ReadAllText(chosen).Trim() : "python";
         var start = new ProcessStartInfo(python)
         {
-            ArgumentList = { "-I", Path.Combine(home, "fastzip.py"), "serve" },
+            ArgumentList = { "-I", Path.Combine(home, "tuckzip.py"), "serve" },
             CreateNoWindow = true,
             UseShellExecute = false,
             RedirectStandardInput = true,
@@ -67,7 +67,7 @@ static class Engine
         };
         Process process;
         try { process = Process.Start(start)!; }
-        catch (Win32Exception) { throw new EngineException("Python was not found. FastZip needs Python 3.14 or newer."); }
+        catch (Win32Exception) { throw new EngineException("Python was not found. TuckZip needs Python 3.14 or newer."); }
 
         using (process)
         {
@@ -124,7 +124,7 @@ static class Engine
             if (huge != null) throw new HugeException(huge);
             var detail = await errors;
             throw new EngineException(failure ?? (detail.Contains("ModuleNotFoundError")
-                ? "FastZip needs Python 3.14 or newer."
+                ? "TuckZip needs Python 3.14 or newer."
                 : "The compression engine stopped unexpectedly. " + detail.Trim().Split('\n')[^1]));
         }
     }

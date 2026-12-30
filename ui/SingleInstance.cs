@@ -3,13 +3,13 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
-namespace FastZip;
+namespace TuckZip;
 
 /// Explorer starts one process per selected file. The first one keeps the window,
 /// the others hand it their arguments and exit.
 static class SingleInstance
 {
-    static readonly string Name = $"FastZip-{Environment.UserName}-{Environment.GetEnvironmentVariable("FASTZIP_INSTANCE")}";
+    static readonly string Name = $"TuckZip-{Environment.UserName}-{Environment.GetEnvironmentVariable("TUCKZIP_INSTANCE")}";
     static Mutex? owned;
 
     [DllImport("user32.dll")]

@@ -1,7 +1,7 @@
-// The FastZip entry in Windows 11's right-click menu: "FastZip" with Compress inside, and the
+// The TuckZip entry in Windows 11's right-click menu: "TuckZip" with Compress inside, and the
 // two ways to extract when it is an archive.
 // Windows loads this in its own helper process (dllhost.exe), never inside File Explorer.
-// It only starts the FastZip programs that sit next to it.
+// It only starts the TuckZip programs that sit next to it.
 #define UNICODE
 #define NOMINMAX
 #include <windows.h>
@@ -17,7 +17,7 @@ static long live;           // objects in use, so Windows knows when it can unlo
 
 enum class Kind { Root, ExtractHere, ExtractTo, Compress };
 
-static std::wstring App(const wchar_t* name = L"FastZip.exe")
+static std::wstring App(const wchar_t* name = L"TuckZip.exe")
 {
     wchar_t path[MAX_PATH * 4];
     GetModuleFileNameW(self, path, ARRAYSIZE(path));
@@ -59,7 +59,7 @@ static bool OneArchive(IShellItemArray* items)
     return false;
 }
 
-// Start FastZip as an ordinary program, not as part of the menu's package.
+// Start TuckZip as an ordinary program, not as part of the menu's package.
 static HRESULT Start(const std::wstring& app, const std::wstring& arguments)
 {
     auto line = L"\"" + app + L"\"" + arguments;
@@ -113,7 +113,7 @@ struct Command : Object<IExplorerCommand>
     explicit Command(Kind k) : kind(k) { }
     IFACEMETHODIMP GetTitle(IShellItemArray*, LPWSTR* text) override
     {
-        return SHStrDupW(kind == Kind::Root ? L"FastZip" : kind == Kind::ExtractHere ? L"Extract here"
+        return SHStrDupW(kind == Kind::Root ? L"TuckZip" : kind == Kind::ExtractHere ? L"Extract here"
                          : kind == Kind::ExtractTo ? L"Extract to..." : L"Compress", text);
     }
     IFACEMETHODIMP GetIcon(IShellItemArray*, LPWSTR* icon) override
@@ -139,7 +139,7 @@ struct Command : Object<IExplorerCommand>
         if (kind == Kind::Root || !items) return E_NOTIMPL;
         const std::wstring start = kind == Kind::ExtractHere ? L""
                                  : kind == Kind::ExtractTo ? L" --extract" : L" --compress";
-        const auto app = kind == Kind::ExtractHere ? App(L"FastZipHere.exe") : App();
+        const auto app = kind == Kind::ExtractHere ? App(L"TuckZipHere.exe") : App();
         auto arguments = start;
         DWORD count = 0;
         items->GetCount(&count);

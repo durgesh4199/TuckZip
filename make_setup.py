@@ -1,5 +1,5 @@
-"""Build FastZip-Setup.exe: one file that installs FastZip on any 64-bit Windows 10 or 11 PC.
-Also FastZip-Update.zip, which an installed FastZip downloads to update itself.
+"""Build TuckZip-Setup.exe: one file that installs TuckZip on any 64-bit Windows 10 or 11 PC.
+Also TuckZip-Update.zip, which an installed TuckZip downloads to update itself.
 
     python make_setup.py [--download] <empty folder for temporary files>
 
@@ -25,8 +25,8 @@ FRAMEWORK = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 PACKAGES = os.path.join(os.path.expanduser("~"), ".nuget", "packages")
 MODULES = ("_bz2.pyd", "_ctypes.pyd", "_lzma.pyd", "_zstd.pyd", "select.pyd", "unicodedata.pyd", "libffi-8.dll")
 # The files that change from version to version. Everything else is .NET, Python and their licenses.
-OURS = {"FastZip.exe", "FastZip.dll", "FastZip.deps.json", "FastZip.runtimeconfig.json", "fastzip.py",
-        "FastZipHere.exe", "Uninstall.exe", r"licenses\FastZip-LICENSE.txt"}
+OURS = {"TuckZip.exe", "TuckZip.dll", "TuckZip.deps.json", "TuckZip.runtimeconfig.json", "tuckzip.py",
+        "TuckZipHere.exe", "Uninstall.exe", r"licenses\TuckZip-LICENSE.txt"}
 LEAVE_OUT = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "site-packages", "__pycache__", "venv",
              "pydoc_data", "lib2to3", "sqlite3", "turtle.py", "_pyrepl"}
 
@@ -62,7 +62,7 @@ def bundle_python(to):
 def compile_setup(output, work, payload=None):
     run(os.path.join(FRAMEWORK, "csc.exe"), "/nologo", "/target:winexe", "/optimize+", "/platform:anycpu",
         "/out:" + output, "/lib:" + os.path.join(FRAMEWORK, "WPF"),
-        "/win32icon:" + os.path.join(HERE, "ui", "FastZip.ico"),
+        "/win32icon:" + os.path.join(HERE, "ui", "TuckZip.ico"),
         "/win32manifest:" + os.path.join(HERE, "setup", "app.manifest"),
         *(f"/reference:{name}.dll" for name in ("PresentationFramework", "PresentationCore", "WindowsBase",
                                                 "System.Xaml", "System.IO.Compression")),
@@ -80,24 +80,24 @@ def build_app(work, version, download):
         source = os.path.join(work, "no-downloads")
         os.makedirs(source)
     # .NET stays in separate files, so that an update only needs OURS.
-    run("dotnet", "publish", os.path.join("ui", "FastZip.csproj"), "-c", "Release", "--artifacts-path",
+    run("dotnet", "publish", os.path.join("ui", "TuckZip.csproj"), "-c", "Release", "--artifacts-path",
         os.path.join(work, "build"), "-o", app, "-p:SelfContained=true", "-p:PublishSingleFile=false",
         "-p:RestoreSources=" + source, "-p:NuGetAudit=false", "-p:Version=" + version + ".0")
-    shutil.copy2(os.path.join(HERE, "fastzip.py"), app)
-    shutil.copy2(os.path.join(HERE, "FastZipHere.exe"), app)
+    shutil.copy2(os.path.join(HERE, "tuckzip.py"), app)
+    shutil.copy2(os.path.join(HERE, "TuckZipHere.exe"), app)
     bundle_python(os.path.join(app, "python"))
     notices = os.path.join(PACKAGES, "microsoft.netcore.app.runtime.win-x64")
     notices = os.path.join(notices, sorted(os.listdir(notices))[-1])
     os.makedirs(os.path.join(app, "licenses"))
     for name in ("LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT"):
         shutil.copy2(os.path.join(notices, name), os.path.join(app, "licenses", "dotnet-" + name))
-    shutil.copy2(os.path.join(HERE, "LICENSE"), os.path.join(app, "licenses", "FastZip-LICENSE.txt"))
+    shutil.copy2(os.path.join(HERE, "LICENSE"), os.path.join(app, "licenses", "TuckZip-LICENSE.txt"))
 
     with open(os.path.join(work, "types.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(menu.TYPES))
     with open(os.path.join(work, "Version.cs"), "w", encoding="utf-8") as f:
-        f.write('using System.Reflection;\n[assembly: AssemblyTitle("FastZip Setup")]\n'
-                f'[assembly: AssemblyProduct("FastZip")]\n[assembly: AssemblyVersion("{version}.0.0")]\n')
+        f.write('using System.Reflection;\n[assembly: AssemblyTitle("TuckZip Setup")]\n'
+                f'[assembly: AssemblyProduct("TuckZip")]\n[assembly: AssemblyVersion("{version}.0.0")]\n')
     compile_setup(os.path.join(app, "Uninstall.exe"), work)
     return app
 
@@ -110,7 +110,7 @@ def files(app):
 
 
 def make_update(app, output):
-    """OURS, and the SHA-256 of every installed file, so FastZip can tell if this is all it needs."""
+    """OURS, and the SHA-256 of every installed file, so TuckZip can tell if this is all it needs."""
     hashes = {}
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path, name in files(app):
@@ -129,16 +129,16 @@ def main():
         sys.exit(__doc__)
     work, version = os.path.abspath(folders[0]), make_menu.app_version()
     os.makedirs(os.path.join(work, "menu"))
-    make_menu.build(os.path.join(work, "menu"))         # FastZipHere.exe; the menu itself must be signed first
+    make_menu.build(os.path.join(work, "menu"))         # TuckZipHere.exe; the menu itself must be signed first
     app = build_app(work, version, "--download" in sys.argv)
 
     payload = os.path.join(work, "payload.zip")
     with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path, name in files(app):
             z.write(path, name)
-    output = os.path.join(HERE, "FastZip-Setup.exe")
+    output = os.path.join(HERE, "TuckZip-Setup.exe")
     compile_setup(output, work, payload)
-    small = os.path.join(HERE, "FastZip-Update.zip")
+    small = os.path.join(HERE, "TuckZip-Update.zip")
     make_update(app, small)
     for path in (output, small):
         print(f"{path}: {os.path.getsize(path) / 1e6:.1f} MB")

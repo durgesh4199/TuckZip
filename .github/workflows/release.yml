@@ -1,4 +1,4 @@
-# Builds FastZip-Setup.exe and FastZip-Update.zip from the source in this repository.
+# Builds TuckZip-Setup.exe and TuckZip-Update.zip from the source in this repository.
 # Pushing a version tag (such as v4.1) also publishes them as a release. The tag's message becomes the release notes.
 name: Build
 
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Exact versions: FastZip can only use the small update if its .NET and Python files are still the same.
+      # Exact versions: TuckZip can only use the small update if its .NET and Python files are still the same.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14.8"
@@ -33,7 +33,7 @@ jobs:
         run: |
           import make_menu, os, sys
           if os.environ["GITHUB_REF_NAME"] != "v" + make_menu.app_version():
-              sys.exit("The tag and the version in ui/FastZip.csproj are different.")
+              sys.exit("The tag and the version in ui/TuckZip.csproj are different.")
         env:
           PYTHONPATH: ${{ github.workspace }}
       - name: Build
@@ -51,10 +51,10 @@ jobs:
                   return json.loads(z.read("update.json"))
           before = os.path.join(os.environ["RUNNER_TEMP"], "before.zip")
           if subprocess.run(["gh", "release", "download", "-R", os.environ["GITHUB_REPOSITORY"],
-                             "-p", "FastZip-Update.zip", "-O", before]).returncode:
+                             "-p", "TuckZip-Update.zip", "-O", before]).returncode:
               print("::notice::There is no release to compare with.")
           else:
-              old, new = hashes(before), hashes("FastZip-Update.zip")
+              old, new = hashes(before), hashes("TuckZip-Update.zip")
               other = [name for name in new if new[name] != old.get(name) and name not in make_setup.OURS]
               if other:
                   print(f"::warning::Updating needs the whole setup: {len(other)} files of .NET or Python changed, "
@@ -63,10 +63,10 @@ jobs:
                   print("::notice::The small update is enough for the latest release.")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: FastZip
+          name: TuckZip
           path: |
-            FastZip-Setup.exe
-            FastZip-Update.zip
+            TuckZip-Setup.exe
+            TuckZip-Update.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -84,7 +84,7 @@ jobs:
         run: gh repo clone "$GITHUB_REPOSITORY" . -- --depth 1 --branch "$GITHUB_REF_NAME"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: FastZip
+          name: TuckZip
           path: built
       - name: Publish the release
-        run: gh release create "$GITHUB_REF_NAME" built/FastZip-Setup.exe built/FastZip-Update.zip --verify-tag --title "FastZip ${GITHUB_REF_NAME#v}" --notes-from-tag
+        run: gh release create "$GITHUB_REF_NAME" built/TuckZip-Setup.exe built/TuckZip-Update.zip --verify-tag --title "TuckZip ${GITHUB_REF_NAME#v}" --notes-from-tag

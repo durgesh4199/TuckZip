@@ -6,20 +6,20 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Win32;
 
-namespace FastZip;
+namespace TuckZip;
 
 /// A file of a release, with the SHA-256 that GitHub lists for it.
 record Asset(string Url, long Size, string Sha256);
 
-/// A newer version on the GitHub releases page. `Small` holds only FastZip's own files.
+/// A newer version on the GitHub releases page. `Small` holds only TuckZip's own files.
 record Update(Version Version, Asset Setup, Asset? Small)
 {
-    const string Latest = "https://api.github.com/repos/durgesh4199/FastZip/releases/latest";
-    const string Files = "https://github.com/durgesh4199/FastZip/releases/download/";
-    const string SetupName = "FastZip-Setup.exe", SmallName = "FastZip-Update.zip";
+    const string Latest = "https://api.github.com/repos/durgesh4199/TuckZip/releases/latest";
+    const string Files = "https://github.com/durgesh4199/TuckZip/releases/download/";
+    const string SetupName = "TuckZip-Setup.exe", SmallName = "TuckZip-Update.zip";
     const int BiggestSmall = 50 << 20;
 
-    static readonly HttpClient Web = new() { DefaultRequestHeaders = { { "User-Agent", "FastZip" } } };
+    static readonly HttpClient Web = new() { DefaultRequestHeaders = { { "User-Agent", "TuckZip" } } };
 
     /// The update for `current`, or null if there is none or GitHub can't be reached.
     public static async Task<Update?> Find(Version current)
@@ -54,7 +54,7 @@ record Update(Version Version, Asset Setup, Asset? Small)
         return Get(SetupName) is { } setup ? new(version, setup, Get(SmallName)) : null;
     }
 
-    /// Gets the update ready: the small one if that is enough for the FastZip in `home`, otherwise the setup file.
+    /// Gets the update ready: the small one if that is enough for the TuckZip in `home`, otherwise the setup file.
     public async Task<ReadyUpdate> Prepare(string home, Action<double> progress)
     {
         if (Small is { Size: < BiggestSmall } && ReadyUpdate.CanReplace(home))
@@ -63,7 +63,7 @@ record Update(Version Version, Asset Setup, Asset? Small)
             await Download(Small, zip, progress);
             if (await Task.Run(() => ReadyUpdate.Stage(home, zip)) is { } ready) return ready;
         }
-        var folder = Directory.CreateTempSubdirectory("FastZip-Update-").FullName;
+        var folder = Directory.CreateTempSubdirectory("TuckZip-Update-").FullName;
         try
         {
             var path = Path.Combine(folder, SetupName);
@@ -149,7 +149,7 @@ record ReadyUpdate(string? Setup, string Home, string[] Names)
         return Convert.ToHexStringLower(SHA256.HashData(file));
     }
 
-    /// Swaps the files. Windows lets a program in use be renamed, so FastZip can do this to itself.
+    /// Swaps the files. Windows lets a program in use be renamed, so TuckZip can do this to itself.
     /// If one of them fails, the others are put back.
     public void Replace()
     {
@@ -187,14 +187,14 @@ record ReadyUpdate(string? Setup, string Home, string[] Names)
     /// After the restart: remove the old files and do what else the setup would have done in Windows.
     public static async Task Finish(string home, Version version)
     {
-        using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\FastZip", true))
+        using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TuckZip", true))
             if (home.TrimEnd('\\').Equals(key?.GetValue("InstallLocation") as string, StringComparison.OrdinalIgnoreCase))
             {
                 key!.SetValue("DisplayVersion", version.ToString(2));
                 ArchiveType.Register(home);
-                Shortcut.Refresh(Path.Combine(home, "FastZip.exe"));
+                Shortcut.Refresh(Path.Combine(home, "TuckZip.exe"));
             }
-        for (var i = 0; i < 20 && !Discard(Path.Combine(home, Old)); i++) await Task.Delay(500);     // the old FastZip is still closing
+        for (var i = 0; i < 20 && !Discard(Path.Combine(home, Old)); i++) await Task.Delay(500);     // the old TuckZip is still closing
     }
 
     internal static bool Discard(string folder)

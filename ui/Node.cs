@@ -1,7 +1,7 @@
 using System.ComponentModel;
 using System.Text.Json;
 
-namespace FastZip;
+namespace TuckZip;
 
 /// A file or folder in an archive. Nothing here calls itself, because an archive can have folders thousands deep.
 class Node(string name, Node? parent, bool isFolder) : INotifyPropertyChanged

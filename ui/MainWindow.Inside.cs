@@ -3,7 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 
-namespace FastZip;
+namespace TuckZip;
 
 /// The part of the Extract tab that shows what is in the archive.
 public partial class MainWindow

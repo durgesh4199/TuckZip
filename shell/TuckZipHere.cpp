@@ -1,9 +1,9 @@
 // "Extract here" for small archives: starts at once, because it needs neither .NET nor Python.
-//     FastZipHere.exe <archive>
-//     FastZipHere.exe --show <folder>      only highlight it (FastZip.exe uses this after a big archive)
+//     TuckZipHere.exe <archive>
+//     TuckZipHere.exe --show <folder>      only highlight it (TuckZip.exe uses this after a big archive)
 // It unpacks ordinary files and folders with the archive reader that is part of Windows (libarchive), into a
 // new folder next to the archive. At anything else (a big or damaged archive, a password, links, odd names, files
-// that the user should be warned about) it deletes what it made and lets FastZip.exe do it, which can show progress and explain problems.
+// that the user should be warned about) it deletes what it made and lets TuckZip.exe do it, which can show progress and explain problems.
 #define UNICODE
 #define NOMINMAX
 #include <windows.h>
@@ -19,7 +19,7 @@
 
 using std::wstring;
 using Microsoft::WRL::ComPtr;
-static const LONGLONG kBiggest = 32 << 20;      // bigger archives are quicker with FastZip's own engine
+static const LONGLONG kBiggest = 32 << 20;      // bigger archives are quicker with TuckZip's own engine
 static const ULONGLONG kPatience = 1500;        // ms; after that the user should see progress
 
 static std::vector<wstring> files, folders;     // what we made, in that order
@@ -36,7 +36,7 @@ static bool EndsWith(const wstring& text, const wchar_t* end)
     return text.size() > n && !_wcsicmp(text.c_str() + text.size() - n, end);
 }
 
-// The folder's name, as fastzip.py would choose it. Empty for types that are left to it.
+// The folder's name, as tuckzip.py would choose it. Empty for types that are left to it.
 static wstring FolderName(const wstring& file)
 {
     for (auto end : { L".fzip", L".tar.zst", L".tar.bz2", L".tar.gz", L".tar.xz", L".tzst", L".tbz2", L".tgz", L".txz",
@@ -62,7 +62,7 @@ static bool SafePart(const wstring& part)
              && wcschr(L"0123456789\u00b9\u00b2\u00b3", stem[3]));
 }
 
-// Splits a name from the archive. False if FastZip should look at it.
+// Splits a name from the archive. False if TuckZip should look at it.
 static bool Split(const wchar_t* name, std::vector<wstring>& parts)
 {
     if (!name || !*name || *name == L'/' || *name == L'\\') return false;
@@ -80,7 +80,7 @@ static bool Split(const wchar_t* name, std::vector<wstring>& parts)
     }
 }
 
-// Names that _suspicious() in fastzip.py may warn about. FastZip.exe can show that.
+// Names that _suspicious() in tuckzip.py may warn about. TuckZip.exe can show that.
 static bool Suspicious(const wstring& name, bool downloaded)
 {
     if (name.find_first_of(L"\u202d\u202e") != wstring::npos) return true;
@@ -206,7 +206,7 @@ static bool Unpack(Library& lib, const wstring& archive, const wstring& root)
         {
             DWORD written;
             ok = n > 0 && WriteFile(file, buffer.data(), (DWORD)n, &written, nullptr) && written == (DWORD)n
-                && GetTickCount64() - start < kPatience && (everything += n) < 1LL << 30;    // FastZip.exe may ask first
+                && GetTickCount64() - start < kPatience && (everything += n) < 1LL << 30;    // TuckZip.exe may ask first
             total += n;
         }
         if (ok && !mark.empty()) ok = PutMark(path, mark);
@@ -356,7 +356,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     GetModuleFileNameW(nullptr, full.data(), (DWORD)full.size());
     wstring self = full.data();
     auto folder = self.substr(0, self.find_last_of(L'\\'));
-    auto app = folder + L"\\FastZip.exe";
+    auto app = folder + L"\\TuckZip.exe";
     auto line = L"\"" + app + L"\" --extract-here \"" + archive + L"\"";
     STARTUPINFOW start = { sizeof start };
     PROCESS_INFORMATION process;

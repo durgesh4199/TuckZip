@@ -1,7 +1,7 @@
-<Window x:Class="FastZip.MainWindow"
+<Window x:Class="TuckZip.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="FastZip" Icon="FastZip.ico" Width="820" Height="850" MinWidth="760" MinHeight="700"
+        Title="TuckZip" Icon="TuckZip.ico" Width="820" Height="850" MinWidth="760" MinHeight="700"
         WindowStartupLocation="CenterScreen" AllowDrop="True" Foreground="{StaticResource Text}"
         FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14" UseLayoutRounding="True"
         DragEnter="OnDrag" DragOver="OnDrag" DragLeave="OnDragLeave" Drop="OnDrop"
@@ -35,7 +35,7 @@
           </LinearGradientBrush>
         </Path.Fill>
       </Path>
-      <TextBlock Text="FastZip" FontSize="19" FontWeight="SemiBold" Margin="12,0,12,1" VerticalAlignment="Center"/>
+      <TextBlock Text="TuckZip" FontSize="19" FontWeight="SemiBold" Margin="12,0,12,1" VerticalAlignment="Center"/>
       <Border CornerRadius="7" Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}"
               BorderThickness="1" Padding="9,2,9,3" VerticalAlignment="Center">
         <TextBlock x:Name="VersionText" FontSize="13" Foreground="{StaticResource Muted}"/>
@@ -185,7 +185,7 @@
           <CheckBox x:Name="Lock" Style="{StaticResource Check}" Content="Password" Click="OnLock"
                     ToolTip="Locks the archive, so only people with the password can open it"/>
           <CheckBox x:Name="Recovery" Style="{StaticResource Check}" Content="Recovery data" Margin="20,0,0,0"
-                    ToolTip="Makes the archive about 5% bigger. FastZip can then repair it if a small part gets damaged later"/>
+                    ToolTip="Makes the archive about 5% bigger. TuckZip can then repair it if a small part gets damaged later"/>
           <CheckBox x:Name="Split" Style="{StaticResource Check}" Content="Split into parts" Margin="20,0,0,0" Click="OnSplit"
                     ToolTip="Makes several smaller files instead of a big one, for email or USB sticks"/>
           <CheckBox x:Name="Zip" Style="{StaticResource Check}" Content="Save as ZIP" Click="OnSeparate" Margin="20,0,0,0" Visibility="Collapsed"

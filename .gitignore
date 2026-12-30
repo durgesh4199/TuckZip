@@ -2,3 +2,6 @@ __pycache__/
 bin/
 obj/
 *.partial
+/TuckZip-Setup.exe
+/TuckZip-Update.zip
+/preview/

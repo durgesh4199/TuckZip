@@ -3,7 +3,7 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 
-namespace FastZip;
+namespace TuckZip;
 
 /// Asks for a password: a new one, or the one of a locked archive. It is only kept in memory.
 public partial class PasswordWindow : Window

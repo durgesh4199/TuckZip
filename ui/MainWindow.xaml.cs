@@ -17,7 +17,7 @@ using System.Windows.Shell;
 using Microsoft.Win32;
 using Path = System.IO.Path;
 
-namespace FastZip;
+namespace TuckZip;
 
 public partial class MainWindow : Window
 {
@@ -81,7 +81,7 @@ public partial class MainWindow : Window
     void ShowUpdate()
     {
         UpdateButton.Content = ready == null ? $"Update to {update!.Version}" : "Install update";
-        UpdateButton.ToolTip = $"FastZip {update!.Version} is available";
+        UpdateButton.ToolTip = $"TuckZip {update!.Version} is available";
         UpdateButton.IsEnabled = true;
         UpdateButton.Visibility = Visibility.Visible;
     }
@@ -105,7 +105,7 @@ public partial class MainWindow : Window
             else
             {
                 ready.Replace();
-                var app = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "FastZip.exe")) { ArgumentList = { "--updated" } };
+                var app = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "TuckZip.exe")) { ArgumentList = { "--updated" } };
                 // Bring back what was in the window, if it fits on a command line.
                 string[] open = ExtractTab.IsChecked == true ? archive == null ? [] : ["--extract", archive]
                     : items.Count == 0 ? [] : ["--compress", .. items.Select(i => i.FullPath)];
@@ -131,13 +131,13 @@ public partial class MainWindow : Window
     internal async void ShowUpdated()
     {
         var version = Assembly.GetExecutingAssembly().GetName().Version!;
-        Headline.Text = $"FastZip is now version {version.ToString(2)}";
+        Headline.Text = $"TuckZip is now version {version.ToString(2)}";
         await ReadyUpdate.Finish(AppContext.BaseDirectory, version);
     }
 
     // ------------------------------------------------------------ opening files
 
-    /// Handles command line arguments, ours or those of a second FastZip.
+    /// Handles command line arguments, ours or those of a second TuckZip.
     internal void Open(string[] args)
     {
         var compress = args.Contains("--compress");
@@ -194,7 +194,7 @@ public partial class MainWindow : Window
         if (!IsArchive(path))
         {
             var type = Directory.Exists(path) ? "folders" : Path.GetExtension(path) is { Length: > 0 } x ? x + " files" : "this file";
-            ShowEnd(false, $"FastZip can't extract {type}",
+            ShowEnd(false, $"TuckZip can't extract {type}",
                 "It opens ZIP, RAR, 7Z, TAR, ZST, XZ, GZ, BZ2, ISO and CAB files.");
             return;
         }
@@ -343,7 +343,7 @@ public partial class MainWindow : Window
         long? most = split is { } mb ? (long)mb << 20 : null;
         if (!Each && estimate != null && estimate.Packed / most > 990)
         {
-            ShowEnd(false, "That would make too many parts", "FastZip makes at most 999 parts. Untick Split into parts and tick it again to choose a bigger size.");
+            ShowEnd(false, "That would make too many parts", "TuckZip makes at most 999 parts. Untick Split into parts and tick it again to choose a bigger size.");
             return;
         }
         if (Each)
@@ -362,7 +362,7 @@ public partial class MainWindow : Window
         var dialog = new SaveFileDialog
         {
             Title = "Save archive as", FilterIndex = password != null && saveAs == 3 ? 1 : saveAs,
-            Filter = $"FastZip archive (*{OwnType})|*{OwnType}|ZIP file, {(password == null ? "opens on any PC" : "file names stay visible")} (*{ZipType})|*{ZipType}"
+            Filter = $"TuckZip archive (*{OwnType})|*{OwnType}|ZIP file, {(password == null ? "opens on any PC" : "file names stay visible")} (*{ZipType})|*{ZipType}"
                 + (password == null ? $"|Standard archive (*{standard})|*{standard}" : ""), OverwritePrompt = false, AddExtension = false,
             FileName = name is "" or null ? "archive" : name,
             InitialDirectory = Path.GetDirectoryName(first.FullPath) ?? "",
@@ -376,7 +376,7 @@ public partial class MainWindow : Window
             ShowEnd(false, "This type can't have a password", $"Save it as {OwnType} or {ZipType}, or untick Password.");
             return;
         }
-        if ((File.Exists(target) || split != null && File.Exists(target + ".001")) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
+        if ((File.Exists(target) || split != null && File.Exists(target + ".001")) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "TuckZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         if (!SpaceAt(target, estimate, zip)) return;
         await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true, password, split = most },
@@ -413,7 +413,7 @@ public partial class MainWindow : Window
     bool SpaceAt(string target, JobEstimate? estimate, bool zip) =>
         estimate == null || Disk.Free(target) is not { } free || free >= Needed(estimate, zip) || MessageBox.Show(this,
             $"There may not be enough space on {Disk.Name(target)}\n\nThis needs about {Format.Size(Needed(estimate, zip))}, and {Format.Size(free)} is free."
-            + "\n\nTry anyway?", "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+            + "\n\nTry anyway?", "TuckZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
 
     (string, string) Packed(JobResult r, string start, string where)
     {
@@ -709,7 +709,7 @@ public partial class MainWindow : Window
     {
         if (job == null) return;
         e.Cancel = true;
-        if (closing || MessageBox.Show(this, "FastZip is still working. Stop and close?", "FastZip",
+        if (closing || MessageBox.Show(this, "TuckZip is still working. Stop and close?", "TuckZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         if (job == null) { Dispatcher.BeginInvoke(Close); return; }     // finished while the question was open
         closing = true;

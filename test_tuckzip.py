@@ -1,4 +1,4 @@
-"""Run with: python -m unittest -v test_fastzip"""
+"""Run with: python -m unittest -v test_tuckzip"""
 import io
 import json
 import os
@@ -14,7 +14,7 @@ import unittest
 import unittest.mock
 import zipfile
 
-import fastzip as fz
+import tuckzip as fz
 
 
 def tree(root):
@@ -30,7 +30,7 @@ def tree(root):
     return found
 
 
-class FastZipTests(unittest.TestCase):
+class TuckZipTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)

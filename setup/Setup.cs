@@ -1,5 +1,5 @@
-// The FastZip installer. Built twice by make_setup.py with the C# 5 compiler that is part of Windows:
-// with the program files inside it is FastZip-Setup.exe, without them it is Uninstall.exe.
+// The TuckZip installer. Built twice by make_setup.py with the C# 5 compiler that is part of Windows:
+// with the program files inside it is TuckZip-Setup.exe, without them it is Uninstall.exe.
 // Everything is for the current user only, so no administrator rights are needed.
 //     /S   install or uninstall without a window (exit code 0 = done)
 using System;
@@ -25,18 +25,24 @@ class SetupException : Exception { public SetupException(string message) : base(
 static class Installer
 {
     public static readonly string Home = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "FastZip");
-    static readonly string App = Path.Combine(Home, "FastZip.exe");
-    static readonly string Here = Path.Combine(Home, "FastZipHere.exe");      // extracts without a window
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "TuckZip");
+    static readonly string App = Path.Combine(Home, "TuckZip.exe");
+    static readonly string Here = Path.Combine(Home, "TuckZipHere.exe");      // extracts without a window
     static readonly string FileList = Path.Combine(Home, "files.txt");
     static readonly string StartMenu = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.Programs), "FastZip.lnk");
+        Environment.GetFolderPath(Environment.SpecialFolder.Programs), "TuckZip.lnk");
     static readonly string Desktop = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "FastZip.lnk");
-    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\FastZip";
-    const string Compress = @"Software\Classes\AllFilesystemObjects\shell\FastZip";
+        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "TuckZip.lnk");
+    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\TuckZip";
+    const string Compress = @"Software\Classes\AllFilesystemObjects\shell\TuckZip";
     const string ByType = @"Software\Classes\SystemFileAssociations";
-    static readonly string[] Older = { "python.txt", "menu.py", "app.pyw", "fastzip.py", "FastZip.exe" };
+    static readonly string[] Older = { "python.txt", "menu.py", "tuckzip.py", "TuckZip.exe" };
+
+    // TuckZip was called FastZip before 5.0.
+    static readonly string OldHome = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "FastZip");
+    static readonly string OldUninstall = Path.Combine(OldHome, "Uninstall.exe");
+    const string OldKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\FastZip";
 
     public static readonly string Version = Assembly.GetExecutingAssembly().GetName().Version.ToString(2);
     public static readonly bool HasFiles = Resource("payload") != null;
@@ -64,13 +70,37 @@ static class Installer
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    public static bool HasOld() { return File.Exists(OldUninstall); }
+
+    // Its own uninstaller knows best what it put where. Archives and other files are never part of that.
+    // True if it had a desktop shortcut.
+    static bool RemoveOld()
+    {
+        if (!HasOld()) return false;
+        bool desktop;
+        using (var key = Registry.CurrentUser.OpenSubKey(OldKey)) desktop = key != null && key.GetValue("DesktopShortcut") != null;
+        try
+        {
+            using (var process = Process.Start(new ProcessStartInfo(OldUninstall, "/S") { UseShellExecute = false }))
+                process.WaitForExit();
+        }
+        catch (System.ComponentModel.Win32Exception) { }        // it stays in Windows' list of apps, to remove from there
+        return desktop;
+    }
+
     static void CheckNotRunning()
     {
-        foreach (var path in new[] { App, Path.Combine(Home, "python", "python.exe") })
+        CheckNotRunning(Home, "TuckZip");
+        if (HasFiles && HasOld()) CheckNotRunning(OldHome, "FastZip");
+    }
+
+    static void CheckNotRunning(string home, string name)
+    {
+        foreach (var path in new[] { Path.Combine(home, name + ".exe"), Path.Combine(home, "python", "python.exe") })
         {
             if (!File.Exists(path)) continue;
             try { using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
-            catch (IOException) { throw new SetupException("FastZip is open. Close it, then try again."); }
+            catch (IOException) { throw new SetupException(name + " is open. Close it, then try again."); }
         }
     }
 
@@ -104,7 +134,7 @@ static class Installer
 
     public static void Install(bool desktop, Action<double> progress)
     {
-        if (!Environment.Is64BitOperatingSystem) throw new SetupException("FastZip needs a 64-bit version of Windows.");
+        if (!Environment.Is64BitOperatingSystem) throw new SetupException("TuckZip needs a 64-bit version of Windows.");
         CheckNotRunning();
         var fresh = Home + ".new";                    // unpack next to it, then swap: a failure changes nothing
         var names = new List<string>();
@@ -150,11 +180,12 @@ static class Installer
             catch (UnauthorizedAccessException) { }
         }
 
-        AddEntry(Compress, "Compress with FastZip", "--compress", false);
+        desktop |= RemoveOld();
+        AddEntry(Compress, "Compress with TuckZip", "--compress", false);
         foreach (var type in Types())
         {
-            AddEntry(ByType + "\\" + type + @"\shell\FastZipExtractHere", "Extract here with FastZip", null, true);
-            AddEntry(ByType + "\\" + type + @"\shell\FastZipExtract", "Extract with FastZip...", "--extract", true);
+            AddEntry(ByType + "\\" + type + @"\shell\TuckZipExtractHere", "Extract here with TuckZip", null, true);
+            AddEntry(ByType + "\\" + type + @"\shell\TuckZipExtract", "Extract with TuckZip...", "--extract", true);
         }
         ArchiveType.Register(Home);
         Shortcut.Create(StartMenu, App, Home);
@@ -163,9 +194,9 @@ static class Installer
         using (var key = Registry.CurrentUser.CreateSubKey(UninstallKey))
         {
             var remove = "\"" + Path.Combine(Home, "Uninstall.exe") + "\"";
-            key.SetValue("DisplayName", "FastZip");
+            key.SetValue("DisplayName", "TuckZip");
             key.SetValue("DisplayVersion", Version);
-            key.SetValue("Publisher", "FastZip");
+            key.SetValue("Publisher", "TuckZip");
             key.SetValue("DisplayIcon", App);
             key.SetValue("InstallLocation", Home);
             key.SetValue("UninstallString", remove);
@@ -206,8 +237,8 @@ static class Installer
         Registry.CurrentUser.DeleteSubKeyTree(Compress, false);
         foreach (var type in Types())
         {
-            Registry.CurrentUser.DeleteSubKeyTree(ByType + "\\" + type + @"\shell\FastZipExtractHere", false);
-            Registry.CurrentUser.DeleteSubKeyTree(ByType + "\\" + type + @"\shell\FastZipExtract", false);
+            Registry.CurrentUser.DeleteSubKeyTree(ByType + "\\" + type + @"\shell\TuckZipExtractHere", false);
+            Registry.CurrentUser.DeleteSubKeyTree(ByType + "\\" + type + @"\shell\TuckZipExtract", false);
             DeleteIfEmpty(ByType + "\\" + type + @"\shell");         // other programs may use these
             DeleteIfEmpty(ByType + "\\" + type);
         }
@@ -229,7 +260,7 @@ static class Installer
         if (!string.Equals(folder, Home, StringComparison.OrdinalIgnoreCase)) return;
         try
         {
-            var aside = Path.Combine(Path.GetTempPath(), "FastZip-Uninstall.exe");
+            var aside = Path.Combine(Path.GetTempPath(), "TuckZip-Uninstall.exe");
             Environment.CurrentDirectory = Path.GetTempPath();          // or this program keeps the folder in use
             File.Delete(aside);
             File.Move(self, aside);
@@ -274,11 +305,15 @@ static class Program
         var close = (Button)window.FindName("Cancel");
         bool busy = false, done = false;
 
-        window.Title = install ? "FastZip Setup" : "Uninstall FastZip";
-        title.Text = install ? "Install FastZip " + Installer.Version : "Uninstall FastZip?";
-        text.Text = install
+        window.Title = install ? "TuckZip Setup" : "Uninstall TuckZip";
+        var renamed = install && Installer.HasOld();
+        title.Text = renamed ? "FastZip is now TuckZip" : install ? "Install TuckZip " + Installer.Version : "Uninstall TuckZip?";
+        text.Text = renamed
+            ? "It's the same app with a new name. This installs TuckZip " + Installer.Version + " and removes FastZip.\n\n" +
+              "Your files and archives stay where they are, and .fzip archives open as before."
+            : install
             ? "Compress files quickly, and extract ZIP, RAR, 7Z and more.\n\n" +
-              "This also adds \"Compress with FastZip\" and \"Extract with FastZip\" to the right-click menu. " +
+              "This also adds \"Compress with TuckZip\" and \"Extract with TuckZip\" to the right-click menu. " +
               "It installs for your account only."
             : "This removes the program and its right-click menu entries. Your files and archives stay where they are.";
         desktop.Visibility = install ? Visibility.Visible : Visibility.Collapsed;
@@ -297,7 +332,7 @@ static class Program
             if (done)
             {
                 try { Installer.Open(); window.Close(); }
-                catch (Exception error) { text.Text = "FastZip couldn't be opened. " + error.Message; }
+                catch (Exception error) { text.Text = "TuckZip couldn't be opened. " + error.Message; }
                 return;
             }
             var shortcut = desktop.IsChecked == true;
@@ -322,7 +357,7 @@ static class Program
             bar.Visibility = Visibility.Hidden;
             if (!done)
             {
-                title.Text = install ? "FastZip wasn't installed" : "FastZip wasn't fully removed";
+                title.Text = install ? "TuckZip wasn't installed" : "TuckZip wasn't fully removed";
                 text.Text = problem;
                 go.Content = "Try again";
                 go.IsEnabled = true;
@@ -330,12 +365,12 @@ static class Program
             }
             desktop.Visibility = Visibility.Collapsed;
             close.Content = "Close";
-            title.Text = install ? "FastZip is installed" : "FastZip is removed";
+            title.Text = install ? "TuckZip is installed" : "TuckZip is removed";
             text.Text = install
                 ? "Open it from the Start menu, or right-click any file or folder. " +
                   "On Windows 11, the entries are under \"Show more options\"."
                 : "You can close this window.";
-            go.Content = "Open FastZip";
+            go.Content = "Open TuckZip";
             go.IsEnabled = install;
             go.Visibility = install ? Visibility.Visible : Visibility.Collapsed;
         };

@@ -2,7 +2,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 
-namespace FastZip;
+namespace TuckZip;
 
 /// One file or folder in the list. Folder sizes are counted in the background.
 sealed class Item : INotifyPropertyChanged

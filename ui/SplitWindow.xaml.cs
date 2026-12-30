@@ -4,7 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 
-namespace FastZip;
+namespace TuckZip;
 
 /// Asks how big the parts of an archive can be, in MB.
 public partial class SplitWindow : Window
