@@ -495,7 +495,7 @@ public partial class MainWindow : Window
         {
             ShowIdle();
             Headline.Text = "Cancelled";
-            Detail.Text = what == "Extracting" ? "Files that were already extracted have been kept."
+            Detail.Text = what == "Extracting" ? "Any files that were already extracted have been kept."
                 : what != "Compressing" ? "The archive wasn't changed." : Each ? "Archives that were already finished have been kept." : "Nothing was saved.";
         }
         catch (EngineException e) { ShowEnd(false, what switch
@@ -586,7 +586,7 @@ public partial class MainWindow : Window
         var notes = new List<string>();
         if (warnings.Length > 0) notes.Add($"Be careful with {warnings.Length:N0} {(warnings.Length == 1 ? "file" : "files")}");
         if (problems.Length > 0) notes.Add($"{problems.Length:N0} {(problems.Length == 1 ? "item was" : "items were")} skipped or incomplete");
-        if (threats.Length == 0) Detail.Text += $"\n{string.Join("  •  ", notes)}:";
+        if (threats.Length == 0) Detail.Text = $"{string.Join("  •  ", notes)}, listed below\n{detail}";       // first, as a long path may not fit
         Problems.ItemsSource = new[] { threats, warnings, problems }.SelectMany(list => list).ToArray();
         Problems.Visibility = Visibility.Visible;
     }

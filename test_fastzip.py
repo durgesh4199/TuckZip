@@ -244,6 +244,29 @@ class FastZipTests(unittest.TestCase):
                     with self.assertRaises(fz.Damaged):
                         fz.test(self.zst)
 
+    def test_rescues_from_a_cut_off_archive(self):
+        rng = random.Random(3)
+        for i in range(9):
+            self.put(f"{i}.mp4", rng.randbytes(7 * fz.MB))
+        whole = tree(self.src)
+        for mode in fz.MODES:
+            for password in (None, "p"):
+                fz.create([self.src], self.zst, mode, password=password)
+                size = os.path.getsize(self.zst)
+                for left, least in ((size // 2, 2), (size - 10, 6), (size - 100, 6)):
+                    os.truncate(self.zst, left)
+                    with self.subTest(mode, password=password, left=left):
+                        out = fz.extract(self.zst, os.path.join(self.dir, "out"), password=password)
+                        found = tree(os.path.join(out.path, "src"))
+                        self.assertGreaterEqual(len(found), least)
+                        self.assertEqual(found, {name: whole[name] for name in found})
+                        if len(found) < len(whole):
+                            self.assertTrue(out.problems)
+                        shutil.rmtree(out.path)
+                    if left == size // 2:
+                        fz.create([self.src], self.zst, mode, password=password)
+                        size = os.path.getsize(self.zst)
+
     def test_makes_zip(self):
         self.sample()
         path = os.path.join(self.dir, "z.zip")
@@ -284,7 +307,7 @@ class FastZipTests(unittest.TestCase):
             path = os.path.join(self.dir, name)
             if name == "zeros.bin.gz":
                 with fz.gzip.open(path, "wb") as f:
-                    f.write(bytes(8 * fz.MB))
+                    f.write(b"ab" * 4 * fz.MB)
             elif name.endswith("gz"):
                 with tarfile.open(path, "w:gz") as t:
                     t.add(self.src, "src")

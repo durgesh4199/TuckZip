@@ -5,7 +5,7 @@ Shrink files and folders in seconds, and open ZIP, RAR, 7Z and more.</p>
 
 <p align="center"><a href="https://github.com/durgesh4199/FastZip/releases/latest"><b>Download for Windows</b></a></p>
 
-<p align="center"><img src="docs/fastzip.png" width="620" alt="The FastZip window with two folders added, the four compression levels, and the options for recovery data, ZIP and separate archives"></p>
+<p align="center"><img src="docs/fastzip.png" width="620" alt="The FastZip window with two folders added, the four compression levels, and the options for a password, recovery data, ZIP and separate archives"></p>
 
 ## What is FastZip?
 
@@ -60,8 +60,7 @@ music are already compressed, so they hardly shrink with any program.
 - For someone who doesn't have FastZip, choose **ZIP file** when saving. It opens on almost any PC, but is usually
   bigger. You can also choose **Standard archive**, which makes a `.tar.zst` file (`.tar.xz` with Maximum).
 - **Recovery data** makes an archive about 5% bigger, and can repair damage of up to about 5% in one place. It isn't
-  available for ZIP files. This and saving as ZIP are new and not fully tested yet, so keep a second copy of
-  anything important.
+  available for ZIP files. It doesn't replace a second copy of anything important.
 
 <details>
 <summary><b>For developers</b></summary>

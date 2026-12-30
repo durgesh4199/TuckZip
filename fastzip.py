@@ -948,6 +948,7 @@ def _create_zip(paths, archive, mode, progress, cancel, leave_out, password=None
         when = time.localtime(max(0, st.st_mtime))[:6]
         info = zipfile.ZipInfo(name, min(max(when, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 58)))
         info.header_offset = out.tell()
+        info.CRC = info.file_size = info.compress_size = 0
         return info
 
     def add(info):
@@ -1602,6 +1603,9 @@ class _Unlocked:
     def tell(self):
         return self.at
 
+    def seekable(self):
+        return True
+
 
 @functools.lru_cache(16)
 def _counters(block):
@@ -1672,6 +1676,33 @@ def _read_table(f, end):
     return rows if offset == end - length - 8 else None
 
 
+def _find_frames(f, end):
+    """Like _read_table, for when the table at the end is damaged or missing: finds the chunks one after another,
+    up to the first damaged one. None if this doesn't look like one of our archives."""
+    rows, at = [], 0
+    with contextlib.suppress(Damaged, zstd.ZstdError):
+        while at < end:
+            f.seek(at)
+            if f.read(4) == struct.pack("<I", SKIP_MAGIC):
+                return rows or None              # this is where the table begins, so nothing is missing
+            f.seek(at)
+            d, size, read = zstd.ZstdDecompressor(), 0, 0
+            while not d.eof and size <= MAX_FRAME:
+                data = f.read(MB) if d.needs_input else b""
+                if d.needs_input and not data:
+                    raise Damaged
+                read += len(data)
+                size += len(d.decompress(data, MB))
+            if not d.eof:
+                return None
+            read -= len(d.unused_data)
+            rows.append((at, read, size))
+            at += read
+        if len(rows) == 1:
+            return None                          # another program made it
+    return rows + [(0, 1, 512)] if rows else None        # that one can't be unpacked
+
+
 def _varint(data, at):
     value = shift = 0
     while shift < 63:
@@ -1683,36 +1714,68 @@ def _varint(data, at):
     raise ValueError
 
 
-def _read_xz_table(f, end):
-    """Like _read_table, for .xz: walk the stream footers from the end backwards."""
-    rows = []
+def _xz_stream(f, end):
+    """(start, size of the contents) of the .xz stream that ends at `end`, or None if there is no valid one."""
+    if end < 32:
+        return None
+    f.seek(end - 12)
+    data = f.read(12)
+    if len(data) < 12:
+        return None
+    crc, back, flags, magic = struct.unpack("<II2s2s", data)
+    index_size = (back + 1) * 4
+    if magic != b"YZ" or crc != zlib.crc32(struct.pack("<I", back) + flags) or index_size > min(end - 24, 64 * MB):
+        return None
+    f.seek(end - 12 - index_size)
+    index = f.read(index_size)
+    if index[0] or zlib.crc32(index[:-4]) != struct.unpack("<I", index[-4:])[0]:
+        return None
     try:
-        while end:
-            if end < 32:
-                return None
-            f.seek(end - 12)
-            crc, back, flags, magic = struct.unpack("<II2s2s", f.read(12))
-            index_size = (back + 1) * 4
-            if magic != b"YZ" or crc != zlib.crc32(struct.pack("<I", back) + flags) \
-                    or index_size > min(end - 24, 64 * MB):
-                return None
-            f.seek(end - 12 - index_size)
-            index = f.read(index_size)
-            if index[0] or zlib.crc32(index[:-4]) != struct.unpack("<I", index[-4:])[0]:
-                return None
-            count, at = _varint(index, 1)
-            packed, size = 24 + index_size, 0
-            for _ in range(count):
-                block, at = _varint(index, at)
-                plain, at = _varint(index, at)
-                packed, size = packed + (block + 3) // 4 * 4, size + plain
-            if packed > end or size > MAX_FRAME:
-                return None
-            end -= packed
-            rows.append((end, packed, size))
+        count, at = _varint(index, 1)
+        packed, size = 24 + index_size, 0
+        for _ in range(count):
+            block, at = _varint(index, at)
+            plain, at = _varint(index, at)
+            packed, size = packed + (block + 3) // 4 * 4, size + plain
     except (ValueError, IndexError):
         return None
-    return rows[::-1] or None
+    return None if packed > end or size > MAX_FRAME else (end - packed, size)
+
+
+def _read_xz_table(f, end, rescue=False):
+    """Like _read_table, for .xz: walk the stream footers from the end backwards. `rescue` skips damaged
+    streams. Those become rows that can't be unpacked."""
+    rows, found = [], False
+    while end:
+        stream = None
+        with contextlib.suppress(Damaged):
+            stream = _xz_stream(f, end)
+        if stream:
+            rows.append((stream[0], end - stream[0], stream[1]))
+            end, found = stream[0], True
+        elif not rescue:
+            return None
+        else:
+            rows.append((0, 1, 512))             # nobody knows how big it was
+            end = _xz_end_before(f, end)
+    return rows[::-1] if found else None
+
+
+def _xz_end_before(f, end):
+    """Where the last undamaged .xz stream before `end` ends, or 0."""
+    high = end - 1                               # find one that ends here at most
+    while high > 0:
+        low = max(0, high - MB)
+        with contextlib.suppress(Damaged):
+            f.seek(low)
+            block = f.read(high - low)
+            at = block.rfind(b"YZ")
+            while at >= 0:
+                if _xz_stream(f, low + at + 2):
+                    return low + at + 2
+                at = block.rfind(b"YZ", 0, at + 1)
+        high = low + 1 if low else 0             # the two letters may be in different blocks
+    return 0
 
 
 def _decompress_chunk(packed, size):
@@ -2478,6 +2541,9 @@ def _process(archive, writer, result, progress, cancel, password=None):
                 with contextlib.suppress(Damaged):       # checks the table, and repairs it if needed
                     rows = table(_Mended(recovery), recovery.length)
                 rows = rows or table(f, recovery.length)
+            if own and unpack and not rows:
+                rows = _find_frames(f, end) if start.startswith(b"\x28\xb5\x2f\xfd") else \
+                    _read_xz_table(f, end, rescue=True)
             f.seek(0)
             if rows:
                 writer.expect(sum(size for _, _, size in rows))
@@ -2636,6 +2702,8 @@ def scan(archive, progress=_no_progress, cancel=None, huge=False, password=None)
                     result.threats[-1] = found
                 elif found not in result.threats:
                     result.threats.append(found)
+        if not result.threats and (count := re.search(r"found ([1-9]\d*) (threat|detection)", text)):
+            result.threats.append(f"Microsoft Defender found {count[1]} {count[2]}{'' if count[1] == '1' else 's'}")
         if not result.threats and (process.returncode or "found no threats" not in text):
             raise ArchiveError(failed)
         # An antivirus that is watching may have taken files away before the scan got to them.
