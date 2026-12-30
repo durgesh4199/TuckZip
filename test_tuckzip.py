@@ -501,7 +501,7 @@ class TuckZipTests(unittest.TestCase):
         self.assertEqual(self.parts("many"), [])
         each = fz.create_each([self.src], self.dir, split=fz.MB)
         self.assertEqual((each.archives, each.parts), (1, 4))
-        self.assertTrue(os.path.exists(os.path.join(self.dir, "src.fzip.004")))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "src" + fz.OWN_TYPE + ".004")))
 
     def test_look_inside(self):
         self.sample()
@@ -561,6 +561,16 @@ class TuckZipTests(unittest.TestCase):
         self.assertEqual(r.files, 2)
         out = fz.extract(inside, os.path.join(self.dir, "out"))
         self.assertEqual(set(tree(out.path)), {"x", "x\\1.txt", "x (2)", "x (2)\\2.txt"})
+
+    def test_archives_from_before_5(self):
+        """They were called .fzip then, and must keep working like .tuck."""
+        for options in ({}, {"password": "x"}, {"split": fz.MB}):
+            archive = os.path.join(self.dir, "old.fzip")
+            result = fz.create([self.src], archive, **options)
+            made = archive + ".001" if result.parts > 1 else archive
+            out = fz.extract(made, os.path.join(self.dir, "out"), password=options.get("password"))
+            self.assertEqual(os.path.basename(out.path).split()[0], "old")
+            self.assertEqual(len(out.problems), 0)
 
 
 if __name__ == "__main__":

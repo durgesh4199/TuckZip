@@ -189,7 +189,7 @@
           <CheckBox x:Name="Split" Style="{StaticResource Check}" Content="Split into parts" Margin="20,0,0,0" Click="OnSplit"
                     ToolTip="Makes several smaller files instead of a big one, for email or USB sticks"/>
           <CheckBox x:Name="Zip" Style="{StaticResource Check}" Content="Save as ZIP" Click="OnSeparate" Margin="20,0,0,0" Visibility="Collapsed"
-                    ToolTip="ZIP files open on any PC. They are bigger than .fzip files"/>
+                    ToolTip="ZIP files open on any PC. They are bigger than .tuck files"/>
           <CheckBox x:Name="Separate" Style="{StaticResource Check}" Content="Separate archive for each" Margin="20,0,0,0" Visibility="Collapsed" Click="OnSeparate"
                     ToolTip="Makes one archive per folder or file in the list, instead of one with everything"/>
         </StackPanel>

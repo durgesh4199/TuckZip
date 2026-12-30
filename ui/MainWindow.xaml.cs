@@ -21,9 +21,9 @@ namespace TuckZip;
 
 public partial class MainWindow : Window
 {
-    const string OwnType = ".fzip", ZipType = ".zip";
+    const string OwnType = ".tuck", OldType = ".fzip", ZipType = ".zip";      // OldType: ours before version 5.0
     static readonly string[] ArchiveTypes =
-        [OwnType, ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".iso", ".cab"];
+        [OwnType, OldType, ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".iso", ".cab"];
 
     readonly ObservableCollection<Item> items = [];
     string? archive, folder, output;
@@ -157,7 +157,7 @@ public partial class MainWindow : Window
     static bool IsArchive(string path) =>
         File.Exists(path) && ArchiveTypes.Any(t => Whole(path).EndsWith(t, StringComparison.OrdinalIgnoreCase));
 
-    /// The name without the number at the end, as in name.fzip.001.
+    /// The name without the number at the end, as in name.tuck.001.
     static string Whole(string path) => Regex.Replace(path, @"\.[0-9]{3}$", "");
 
     void Add(IEnumerable<string> paths)
@@ -330,7 +330,7 @@ public partial class MainWindow : Window
     {
         bool Ends(string type) => path.EndsWith(type, StringComparison.OrdinalIgnoreCase);
         if (Ends(picked) || Ends(standard) || Ends(ZipType)) return path;
-        return (Ends(OwnType) ? path[..^OwnType.Length] : path) + picked;
+        return (Ends(OwnType) || Ends(OldType) ? path[..^OwnType.Length] : path) + picked;       // both are as long
     }
 
     async void OnCompress(object sender, RoutedEventArgs e)
@@ -406,7 +406,7 @@ public partial class MainWindow : Window
         if (waiting) ShowIdle();
     }
 
-    /// The estimates are for .fzip. A ZIP file is usually bigger.
+    /// The estimates are for .tuck. A ZIP file is usually bigger.
     double Needed(JobEstimate e, bool zip) => e.Packed * (zip ? 1.2 : Recovery.IsChecked == true ? 1.09 : 1.03);
 
     /// False if there may not be enough space and the user doesn't want to try.

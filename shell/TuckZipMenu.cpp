@@ -50,7 +50,7 @@ static bool OneArchive(IShellItemArray* items)
     if ((folder & SFGAO_FOLDER) && !(folder & SFGAO_STREAM)) return false;
     auto path = PathAt(items, 0);
     auto type = PathFindExtensionW(path.c_str());
-    if (wcslen(type) == 4 && iswdigit(type[1]) && iswdigit(type[2]) && iswdigit(type[3]))      // name.fzip.001
+    if (wcslen(type) == 4 && iswdigit(type[1]) && iswdigit(type[2]) && iswdigit(type[3]))      // name.tuck.001
     {
         path.resize(path.size() - 4);
         type = PathFindExtensionW(path.c_str());

@@ -310,7 +310,7 @@ static class Program
         title.Text = renamed ? "FastZip is now TuckZip" : install ? "Install TuckZip " + Installer.Version : "Uninstall TuckZip?";
         text.Text = renamed
             ? "It's the same app with a new name. This installs TuckZip " + Installer.Version + " and removes FastZip.\n\n" +
-              "Your files and archives stay where they are, and .fzip archives open as before."
+              "Your files and archives stay where they are, and .fzip archives open as before. New ones end in .tuck."
             : install
             ? "Compress files quickly, and extract ZIP, RAR, 7Z and more.\n\n" +
               "This also adds \"Compress with TuckZip\" and \"Extract with TuckZip\" to the right-click menu. " +

@@ -25,8 +25,8 @@ processor at once.
 
 ### Opens almost everything
 
-- **Opens** FZIP, ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.
-- **Saves** as FZIP, or as ZIP for people who don't have TuckZip.
+- **Opens** TUCK, ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.
+- **Saves** as TUCK, or as ZIP for people who don't have TuckZip.
 
 ### Safe and private
 
@@ -50,7 +50,7 @@ processor at once.
 2. Run it. It includes everything it needs and doesn't ask for administrator rights.
 
 TuckZip was called **FastZip** before version 5.0. If you have FastZip, the setup replaces it, and your `.fzip` files open as
-before.
+before. New archives end in `.tuck`, which FastZip can't open.
 
 It needs 64-bit Windows 10 or 11. The file isn't signed, so Windows may show a warning: click **More info**, then
 **Run anyway**.
@@ -71,9 +71,9 @@ On one test folder (502 MB, about 12,300 files, 8-core PC), Balanced took 2.0 se
 setting took 10.7 seconds, both for about 215 MB. Your results depend on your files and PC. Photos, videos and
 music are already compressed, so they hardly shrink with any program.
 
-## FZIP or ZIP?
+## TUCK or ZIP?
 
-| | `.fzip` | `.zip` |
+| | `.tuck` | `.zip` |
 |---|---|---|
 | Best for | Your own files and backups | Sending to someone else |
 | Opens without TuckZip | Only in some programs | On almost any PC |
@@ -87,10 +87,10 @@ music are already compressed, so they hardly shrink with any program.
 - File Explorer may not open a ZIP with a password. Programs such as 7-Zip and WinRAR can.
 - TuckZip can't open RAR or 7Z files that have a password.
 - Some RAR files made with a very large dictionary (over 64 MB) also need WinRAR to be installed.
-- On Windows 11, double-click an `.fzip` file to look inside it like a folder, unless it has a password. On Windows 10
+- On Windows 11, double-click a `.tuck` file to look inside it like a folder, unless it has a password. On Windows 10
   it opens in TuckZip.
 - You can also save as a **Standard archive**: a `.tar.zst` file, or `.tar.xz` with Maximum.
-- An archive in parts is called `name.fzip.001`, `name.fzip.002` and so on. Keep all parts in one folder, then open the
+- An archive in parts is called `name.tuck.001`, `name.tuck.002` and so on. Keep all parts in one folder, then open the
   first one with TuckZip.
 - Recovery data makes an archive about 5% bigger, and can repair damage of up to about 5% in one place. It doesn't
   replace a second copy of anything important.
@@ -110,12 +110,12 @@ music are already compressed, so they hardly shrink with any program.
 | `.github/workflows/release.yml` | Builds the setup and the small update on GitHub, and publishes them when a version tag is pushed |
 
 ```
-python tuckzip.py c photos.fzip C:\Photos --mode balanced    compress (add --password or --recovery)
-python tuckzip.py c photos.fzip C:\Photos --split 100        compress into parts of 100 MB
-python tuckzip.py l photos.fzip                              list what is inside
-python tuckzip.py x photos.fzip -d D:\Restore                extract (add --only NAME for some files)
-python tuckzip.py t photos.fzip                              check for damage
-python tuckzip.py s photos.fzip                              scan for viruses
+python tuckzip.py c photos.tuck C:\Photos --mode balanced    compress (add --password or --recovery)
+python tuckzip.py c photos.tuck C:\Photos --split 100        compress into parts of 100 MB
+python tuckzip.py l photos.tuck                              list what is inside
+python tuckzip.py x photos.tuck -d D:\Restore                extract (add --only NAME for some files)
+python tuckzip.py t photos.tuck                              check for damage
+python tuckzip.py s photos.tuck                              scan for viruses
 ```
 
 `TuckZip.exe` in this repository is only the window. It needs `tuckzip.py` next to it, .NET 10 and Python 3.14.

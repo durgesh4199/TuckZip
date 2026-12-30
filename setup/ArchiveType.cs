@@ -3,13 +3,14 @@ using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
-/// TuckZip's own file type, .fzip. Not .zst or .xz: Windows opens those itself, and a second app for them
-/// gives them a blank icon until the user chooses one.
+/// TuckZip's own file type: .tuck, and .fzip from before version 5.0. Not .zst or .xz: Windows
+/// opens those itself, and a second app for them gives them a blank icon until the user chooses one.
 /// Also .001, the first part of a split archive, if no other program opens that.
-/// The setup uses this, and TuckZip after a small update. menu.py does the same for .fzip.
+/// The setup uses this, and TuckZip after a small update. menu.py does the same for .tuck and .fzip.
 static class ArchiveType
 {
-    public const string Classes = @"Software\Classes\", Name = "TuckZip.Archive", Ending = ".fzip";
+    public const string Classes = @"Software\Classes\", Name = "TuckZip.Archive";
+    static readonly string[] Endings = { ".tuck", ".fzip" };
     const string Part = "TuckZip.Part", PartEnding = ".001";
     const string OldName = "FastZip.Archive", OldPart = "FastZip.Part";         // from when TuckZip was called FastZip
 
@@ -43,8 +44,9 @@ static class ArchiveType
                     open.DeleteValue("DelegateExecute", false);
                 }
         }
-        using (var key = Registry.CurrentUser.CreateSubKey(Classes + Ending))
-            if (IsFree(key, OldName)) key.SetValue("", Name);       // or another app has it
+        foreach (var ending in Endings)
+            using (var key = Registry.CurrentUser.CreateSubKey(Classes + ending))
+                if (IsFree(key, OldName)) key.SetValue("", Name);       // or another app has it
         using (var type = Registry.CurrentUser.CreateSubKey(Classes + Part))
         {
             type.SetValue("", "First part of an archive");
@@ -68,7 +70,7 @@ static class ArchiveType
 
     public static void Remove()
     {
-        foreach (var pair in new[] { new[] { Ending, Name }, new[] { PartEnding, Part } })
+        foreach (var pair in new[] { new[] { Endings[0], Name }, new[] { Endings[1], Name }, new[] { PartEnding, Part } })
         {
             bool empty;
             using (var key = Registry.CurrentUser.OpenSubKey(Classes + pair[0], true))

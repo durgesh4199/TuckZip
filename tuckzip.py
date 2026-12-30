@@ -1,14 +1,14 @@
 """TuckZip engine and command line.
 
-Archives are named .fzip. Inside they are standard files made of independent chunks, so
-every CPU thread can compress or decompress at once. Other programs open them by these names:
+Archives are named .tuck, or .fzip if they were made before version 5.0. Inside they are standard files made of
+independent chunks, so every CPU thread can compress or decompress at once. Other programs open them by these names:
   instant, turbo, balanced  .tar.zst (Zstandard, with a "zstd seekable" table at the end)
   maximum                   .tar.xz  (LZMA2, one xz stream per chunk)
 It also makes ZIP files, and unpacks ZIP, RAR, 7z, ISO, CAB and other tar, gz, xz, bz2 and zst files.
 
-    python tuckzip.py c photos.fzip C:\\Photos --mode balanced
-    python tuckzip.py x photos.fzip -d D:\\Restore
-    python tuckzip.py t photos.fzip
+    python tuckzip.py c photos.tuck C:\\Photos --mode balanced
+    python tuckzip.py x photos.tuck -d D:\\Restore
+    python tuckzip.py t photos.tuck
 """
 import argparse
 import array
@@ -57,8 +57,9 @@ HUGE = 1024 * MB               # ask before unpacking more than this from an arc
 GROWTH = 250                   # ... that is this many times smaller
 SKIP_MAGIC = 0x184D2A5E
 SEEK_MAGIC = 0x8F92EAB1
-OWN_TYPE = ".fzip"
-ARCHIVE_TYPES = (OWN_TYPE, ".tar.zst", ".tzst", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz",
+OWN_TYPE = ".tuck"
+OWN_TYPES = (OWN_TYPE, ".fzip")          # the second is what they were called before version 5.0
+ARCHIVE_TYPES = (*OWN_TYPES, ".tar.zst", ".tzst", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz",
                  ".tar.bz2", ".tbz2", ".rar", ".7z", ".iso", ".cab")
 # RAR, 7z, CAB and ISO, by the bytes they are recognised by. A part of Windows reads those.
 VIA_WINDOWS = ((0, b"Rar!\x1a\x07"), (0, b"7z\xbc\xaf\x27\x1c"), (0, b"MSCF"), (32769, b"CD001"))
@@ -66,7 +67,7 @@ VIA_WINDOWS = ((0, b"Rar!\x1a\x07"), (0, b"7z\xbc\xaf\x27\x1c"), (0, b"MSCF"), (
 SINGLE = ((b"\x1f\x8b", gzip.open), (b"BZh", bz2.open), (b"\xfd7zXZ\0", lzma.open),
           (b"\x28\xb5\x2f\xfd", zstd.open))
 UNRAR = os.path.join(os.environ.get("ProgramFiles", ""), "WinRAR", "UnRAR.exe")
-LOCKED = "This archive has a password. TuckZip can only open those in FZIP and ZIP files."
+LOCKED = "This archive has a password. TuckZip can only open those in TUCK, FZIP and ZIP files."
 BINARY = getattr(os, "O_BINARY", 0)
 P = zstd.CompressionParameter
 
@@ -193,7 +194,7 @@ def _check_space(folder, need):
 
 # ------------------------------------------------------------- archives in parts
 #
-# name.fzip.001, name.fzip.002 ... are simply the archive cut into pieces of the same size. 7-Zip does it like
+# name.tuck.001, name.tuck.002 ... are simply the archive cut into pieces of the same size. 7-Zip does it like
 # that too, and "copy /b" can join them.
 
 MOST_PARTS = 999
@@ -954,9 +955,9 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, 
     if archive.lower().endswith(".zip"):
         return _create_zip(paths, archive, mode_name, progress, cancel or threading.Event(), leave_out, password,
                            split)
-    if password and not archive.lower().endswith(OWN_TYPE):
+    if password and not archive.lower().endswith(OWN_TYPES):
         raise ArchiveError(f"Only {OWN_TYPE} and .zip files can have a password.")
-    if not archive.lower().endswith((OWN_TYPE, mode.standard_type)):
+    if not archive.lower().endswith((*OWN_TYPES, mode.standard_type)):
         raise ArchiveError(f"The archive name must end with {OWN_TYPE} or .zip, "
                            f"or with {mode.standard_type} in the {mode_name} mode.")
     start = time.perf_counter()
@@ -1560,7 +1561,7 @@ class _Mended:
 
 # ---------------------------------------------------------------- passwords
 #
-# All encryption is done by Windows (bcrypt.dll). An .fzip file with a password is an ordinary one, encrypted as
+# All encryption is done by Windows (bcrypt.dll). A .tuck file with a password is an ordinary one, encrypted as
 # a whole, so the names in it are hidden too:
 #
 #     head | pieces of 1 MB, each with a 16 byte tag | the same head again
@@ -2808,7 +2809,7 @@ def _process(archive, writer, result, progress, cancel, password=None):
                         raise Locked
                     writer.expect(sum(i.file_size for i in z.infolist()))
                 return _walk_windows(parts or [_long(archive)], writer, progress, cancel, password)
-            own, end = name.lower().endswith(OWN_TYPE), size
+            own, end = name.lower().endswith(OWN_TYPES), size
             head = _Unlocked.head(start)
             if not head and own and not unpack:  # only the beginning is damaged, and there is another one
                 f.seek(max(0, end - LOCK_SIZE))

@@ -21,13 +21,13 @@ MADE = ("python.txt", "app.pyw", "TuckZipMenu.old")      # written at install; t
 COMPRESS = r"Software\Classes\AllFilesystemObjects\shell\TuckZip"     # files and folders
 BY_TYPE = r"Software\Classes\SystemFileAssociations"
 # Explorer only looks at the last part of a name, so .tar.gz is listed as .gz.
-TYPES = (".fzip", ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2",
-         ".iso", ".cab")
+TYPES = (".tuck", ".fzip", ".zip", ".rar", ".7z", ".tar", ".zst", ".tzst", ".gz", ".tgz", ".xz", ".txz", ".bz2",
+         ".tbz2", ".iso", ".cab")
 
 # TuckZip's own file type, which gets its icon and opens in it. Not .zst or .xz: Windows opens those itself,
 # and a second app for them gives them a blank icon until the user chooses one.
 CLASSES = "Software\\Classes\\"
-MADE_TYPES = (".fzip",)
+MADE_TYPES = (".tuck", ".fzip")             # .fzip is what they were called before version 5.0
 ARCHIVE = "TuckZip.Archive"
 # The part of Windows 11 that shows .tar.zst files as folders. setup/ArchiveType.cs does the same.
 FOLDER = "{0C1FD748-B888-443D-9EC3-AD7E22D48808}"

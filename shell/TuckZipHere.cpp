@@ -39,7 +39,7 @@ static bool EndsWith(const wstring& text, const wchar_t* end)
 // The folder's name, as tuckzip.py would choose it. Empty for types that are left to it.
 static wstring FolderName(const wstring& file)
 {
-    for (auto end : { L".fzip", L".tar.zst", L".tar.bz2", L".tar.gz", L".tar.xz", L".tzst", L".tbz2", L".tgz", L".txz",
+    for (auto end : { L".tuck", L".fzip", L".tar.zst", L".tar.bz2", L".tar.gz", L".tar.xz", L".tzst", L".tbz2", L".tgz", L".txz",
                       L".zip", L".rar", L".tar", L".cab", L".7z" })
         if (EndsWith(file, end))
         {
