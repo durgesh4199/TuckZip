@@ -5,7 +5,7 @@ Shrink files and folders in seconds, and open ZIP, RAR, 7Z and more.</p>
 
 <p align="center"><a href="https://github.com/durgesh4199/FastZip/releases/latest"><b>Download for Windows</b></a></p>
 
-<p align="center"><img src="docs/fastzip.png" width="620" alt="The FastZip window with two folders added and the four compression levels"></p>
+<p align="center"><img src="docs/fastzip.png" width="620" alt="The FastZip window with two folders added, the four compression levels, and the options for recovery data, ZIP and separate archives"></p>
 
 ## What is FastZip?
 
@@ -50,9 +50,12 @@ music are already compressed, so they hardly shrink with any program.
 - FastZip can't open password-protected archives or add passwords.
 - Some RAR files made with a very large dictionary (over 64 MB) also need WinRAR to be installed.
 - New archives are `.fzip` files. On Windows 11, double-click one to look inside it like a folder. On Windows 10 it
-  opens in FastZip. For someone who doesn't have it, choose **For PCs without
-  FastZip** when saving: that makes a `.tar.zst` file (`.tar.xz` with Maximum), which Windows 11 can open. An `.fzip`
-  file can also be renamed to that later.
+  opens in FastZip.
+- For someone who doesn't have FastZip, choose **ZIP file** when saving. It opens on almost any PC, but is usually
+  bigger. You can also choose **Standard archive**, which makes a `.tar.zst` file (`.tar.xz` with Maximum).
+- **Recovery data** makes an archive about 5% bigger, and can repair damage of up to about 5% in one place. It isn't
+  available for ZIP files. This and saving as ZIP are new and not fully tested yet, so keep a second copy of
+  anything important.
 
 <details>
 <summary><b>For developers</b></summary>
