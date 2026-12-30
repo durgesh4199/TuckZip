@@ -13,20 +13,34 @@ FastZip packs your files and folders into one smaller file, so they take less sp
 back up. It does the same job as WinRAR or 7-Zip, with a focus on speed: it uses all the cores of your
 processor at once.
 
-- **See it before you start.** Each level shows about how long it will take and how much space you'll save, and FastZip checks that there is enough room on the drive.
-- **Four levels**, from the quickest result to the smallest file.
+### Fast and simple
+
+- **See it before you start.** Each level shows about how long it will take and how much space you'll save, and
+  FastZip checks that there is enough room on the drive.
+- **Four levels,** from the quickest result to the smallest file.
 - **Right-click to use it.** Compress files, or choose "Extract here" to unpack an archive without opening FastZip.
-- **Opens other archives too:** ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.
-- **Saves as ZIP too,** for people who don't have FastZip.
 - **One archive or many.** Pack everything together, or give each folder its own archive in one go.
-- **Helps when an archive is damaged.** It rescues the files that are still fine. Tick "Recovery data" when you make an archive, and small damage can be repaired.
-- **Careful with downloads.** Extracted files keep Windows' "from the internet" warning, disguised files such as
-  `photo.jpg.exe` are pointed out, and FastZip asks before a tiny archive fills your drive.
+
+### Opens almost everything
+
+- **Opens** FZIP, ZIP, RAR, 7Z, ISO, CAB, TAR, GZ, XZ, BZ2 and ZST.
+- **Saves** as FZIP, or as ZIP for people who don't have FastZip.
+
+### Safe and private
+
 - **Passwords.** Lock an archive with AES-256 encryption. FastZip also opens ZIP files that have a password.
 - **Scan for viruses** with Microsoft Defender before you extract.
+- **Careful with downloads.** Extracted files keep Windows' "from the internet" warning, disguised files such as
+  `photo.jpg.exe` are pointed out, and FastZip asks before a tiny archive fills your drive.
 - **Works offline.** Your files stay on your PC.
-- **Tells you about updates.** When it opens, FastZip asks GitHub if there is a newer version, and shows an Update
-  button if there is. Nothing is installed unless you click it. Most updates are small and don't need the setup.
+
+### Helps when something goes wrong
+
+- **Rescue.** If an archive is damaged or cut off, FastZip saves the files that are still fine and tells you what is
+  missing.
+- **Recovery data.** Tick it when you make an archive, and small damage can be repaired later.
+
+<p align="center"><img src="docs/extract.png" width="620" alt="The Extract tab after a virus scan of a downloaded archive, with the buttons Extract, Scan for Viruses and Check for Damage"></p>
 
 ## Install
 
@@ -35,6 +49,9 @@ processor at once.
 
 It needs 64-bit Windows 10 or 11. The file isn't signed, so Windows may show a warning: click **More info**, then
 **Run anyway**.
+
+**Updates:** when it opens, FastZip asks GitHub if there is a newer version, and shows an **Update** button if there is.
+Nothing is installed unless you click it. Most updates are small and don't need the setup.
 
 ## Which level should I use?
 
@@ -49,18 +66,28 @@ On one test folder (502 MB, about 12,300 files, 8-core PC), Balanced took 2.0 se
 setting took 10.7 seconds, both for about 215 MB. Your results depend on your files and PC. Photos, videos and
 music are already compressed, so they hardly shrink with any program.
 
+## FZIP or ZIP?
+
+| | `.fzip` | `.zip` |
+|---|---|---|
+| Best for | Your own files and backups | Sending to someone else |
+| Opens without FastZip | Only in some programs | On almost any PC |
+| Size | Usually smaller | Usually bigger |
+| Password | Yes, and it hides the file names | Yes, but the file names stay visible |
+| Recovery data | Yes | No |
+
 ## Good to know
 
-- If you forget the password of an archive, nobody can get the files back. An `.fzip` file hides the file names too. In
-  a ZIP they stay visible, and File Explorer may not open it, but 7-Zip and WinRAR can.
+- **If you forget a password, nobody can get the files back.**
+- File Explorer may not open a ZIP with a password. Programs such as 7-Zip and WinRAR can.
 - FastZip can't open RAR or 7Z files that have a password.
 - Some RAR files made with a very large dictionary (over 64 MB) also need WinRAR to be installed.
-- New archives are `.fzip` files. On Windows 11, double-click one to look inside it like a folder. On Windows 10 it
-  opens in FastZip.
-- For someone who doesn't have FastZip, choose **ZIP file** when saving. It opens on almost any PC, but is usually
-  bigger. You can also choose **Standard archive**, which makes a `.tar.zst` file (`.tar.xz` with Maximum).
-- **Recovery data** makes an archive about 5% bigger, and can repair damage of up to about 5% in one place. It isn't
-  available for ZIP files. It doesn't replace a second copy of anything important.
+- On Windows 11, double-click an `.fzip` file to look inside it like a folder, unless it has a password. On Windows 10
+  it opens in FastZip.
+- You can also save as a **Standard archive**: a `.tar.zst` file, or `.tar.xz` with Maximum.
+- Recovery data makes an archive about 5% bigger, and can repair damage of up to about 5% in one place. It doesn't
+  replace a second copy of anything important.
+- The virus scan needs Microsoft Defender to be on. No scan can find everything, so only open files you trust.
 
 <details>
 <summary><b>For developers</b></summary>
@@ -75,9 +102,10 @@ music are already compressed, so they hardly shrink with any program.
 | `test_fastzip.py` | Engine tests |
 
 ```
-python fastzip.py c photos.fzip C:\Photos --mode balanced
-python fastzip.py x photos.fzip -d D:\Restore
-python fastzip.py t photos.fzip
+python fastzip.py c photos.fzip C:\Photos --mode balanced     compress (add --password or --recovery)
+python fastzip.py x photos.fzip -d D:\Restore                extract
+python fastzip.py t photos.fzip                              check for damage
+python fastzip.py s photos.fzip                              scan for viruses
 ```
 
 `FastZip.exe` in this repository is only the window. It needs `fastzip.py` next to it, .NET 10 and Python 3.14.
