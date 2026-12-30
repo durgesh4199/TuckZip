@@ -222,6 +222,18 @@ static class Installer
         }
     }
 
+    // TuckZip in the first right-click menu of Windows 11. menu.py adds it, not the setup: until it is signed, Windows
+    // wants an administrator for that. Anyone can remove it for themselves. If that fails, the rest still has to go.
+    static void RemoveMenu()
+    {
+        try { if (!MenuPackage.Remove("TuckZip.Menu_fnfywfq7ccsnc")) return; }
+        catch (Exception) { return; }
+        foreach (var name in new[] { "TuckZipMenu.dll", "TuckZipMenu.msix", "TuckZipMenu.old" })
+            try { Retry(() => File.Delete(Path.Combine(Home, name))); }
+            catch (IOException) { }                             // Windows still has it loaded
+            catch (UnauthorizedAccessException) { }
+    }
+
     static void DeleteIfEmpty(string path)
     {
         using (var key = Registry.CurrentUser.OpenSubKey(path))
@@ -233,6 +245,7 @@ static class Installer
     {
         CheckNotRunning();
         var self = Assembly.GetExecutingAssembly().Location;
+        RemoveMenu();
         RemoveFiles(self);
         Registry.CurrentUser.DeleteSubKeyTree(Compress, false);
         foreach (var type in Types())
@@ -268,6 +281,23 @@ static class Installer
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+}
+
+// Apart from the rest, because older versions of Windows don't have what it uses.
+static class MenuPackage
+{
+    // Removes the package for this user. True if it is gone, or was never there.
+    public static bool Remove(string family)
+    {
+        var manager = new Windows.Management.Deployment.PackageManager();
+        foreach (var name in manager.FindPackagesForUser("", family).Select(p => p.Id.FullName).ToList())
+        {
+            var removal = manager.RemovePackageAsync(name);
+            for (var i = 0; removal.Status == Windows.Foundation.AsyncStatus.Started && i < 300; i++) Thread.Sleep(100);
+            if (removal.Status != Windows.Foundation.AsyncStatus.Completed) return false;
+        }
+        return true;
     }
 }
 

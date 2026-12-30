@@ -22,6 +22,7 @@ import menu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FRAMEWORK = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+METADATA = os.path.join(os.environ["SystemRoot"], "System32", "WinMetadata")     # what Windows itself offers
 PACKAGES = os.path.join(os.path.expanduser("~"), ".nuget", "packages")
 MODULES = ("_bz2.pyd", "_ctypes.pyd", "_lzma.pyd", "_zstd.pyd", "select.pyd", "unicodedata.pyd", "libffi-8.dll")
 # The files that change from version to version. Everything else is .NET, Python and their licenses.
@@ -65,7 +66,9 @@ def compile_setup(output, work, payload=None):
         "/win32icon:" + os.path.join(HERE, "ui", "TuckZip.ico"),
         "/win32manifest:" + os.path.join(HERE, "setup", "app.manifest"),
         *(f"/reference:{name}.dll" for name in ("PresentationFramework", "PresentationCore", "WindowsBase",
-                                                "System.Xaml", "System.IO.Compression")),
+                                                "System.Xaml", "System.IO.Compression", "System.Runtime")),
+        *(f"/reference:{os.path.join(METADATA, name)}.winmd" for name in ("Windows.Foundation", "Windows.ApplicationModel",
+                                                                          "Windows.Management")),
         "/resource:" + os.path.join(work, "types.txt") + ",types",
         *(["/resource:" + payload + ",payload"] if payload else []),
         os.path.join(work, "Version.cs"), os.path.join(HERE, "setup", "ArchiveType.cs"),
