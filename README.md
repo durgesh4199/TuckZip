@@ -104,6 +104,7 @@ music are already compressed, so they hardly shrink with any program.
 | `shell/`, `make_menu.py` | The quick "Extract here" and the Windows 11 menu entry (C++), and the script that builds them |
 | `menu.py` | Adds or removes the right-click entries when running from source |
 | `test_fastzip.py` | Engine tests |
+| `.github/workflows/release.yml` | Builds the setup and the small update on GitHub, and publishes them when a version tag is pushed |
 
 ```
 python fastzip.py c photos.fzip C:\Photos --mode balanced    compress (add --password or --recovery)
@@ -117,3 +118,20 @@ python fastzip.py s photos.fzip                              scan for viruses
 `FastZip.exe` in this repository is only the window. It needs `fastzip.py` next to it, .NET 10 and Python 3.14.
 
 </details>
+
+## Code signing policy
+
+FastZip isn't signed yet. The plan is to apply for free signing for open source projects from
+[SignPath Foundation](https://signpath.org/).
+
+- **Builds:** releases after 4.0 are built on GitHub from the source code in this repository.
+- **Who does what:** [durgesh4199](https://github.com/durgesh4199) writes and reviews the code, and approves every
+  release.
+- **Privacy:** FastZip doesn't collect anything about you or your files. It connects to the internet only to ask GitHub
+  for a newer version when it opens, and to download an update when you click **Update**.
+- **Removing it:** uninstall FastZip from Windows Settings, under **Apps**.
+
+## License
+
+FastZip is open source under the [MIT License](LICENSE): anyone can use, change and share it for free, as long as the
+copyright notice stays with it. The setup also includes .NET and Python, which have their own licenses.

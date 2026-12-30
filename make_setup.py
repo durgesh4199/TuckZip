@@ -1,15 +1,15 @@
 """Build FastZip-Setup.exe: one file that installs FastZip on any 64-bit Windows 10 or 11 PC.
 Also FastZip-Update.zip, which an installed FastZip downloads to update itself.
 
-    python make_setup.py <empty folder for temporary files>
+    python make_setup.py [--download] <empty folder for temporary files>
 
 It holds the window with its own .NET, the engine with its own small Python, and an uninstaller.
-Needs the .NET 10 SDK, and what make_menu.py needs. Nothing is downloaded.
+Needs the .NET 10 SDK, and what make_menu.py needs. Nothing is downloaded, unless --download is given: then the
+.NET files to include come from nuget.org. GitHub builds the releases this way, see .github/workflows/release.yml.
 """
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +26,7 @@ PACKAGES = os.path.join(os.path.expanduser("~"), ".nuget", "packages")
 MODULES = ("_bz2.pyd", "_ctypes.pyd", "_lzma.pyd", "_zstd.pyd", "select.pyd", "unicodedata.pyd", "libffi-8.dll")
 # The files that change from version to version. Everything else is .NET, Python and their licenses.
 OURS = {"FastZip.exe", "FastZip.dll", "FastZip.deps.json", "FastZip.runtimeconfig.json", "fastzip.py",
-        "FastZipHere.exe", "Uninstall.exe"}
+        "FastZipHere.exe", "Uninstall.exe", r"licenses\FastZip-LICENSE.txt"}
 LEAVE_OUT = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "site-packages", "__pycache__", "venv",
              "pydoc_data", "lib2to3", "sqlite3", "turtle.py", "_pyrepl"}
 
@@ -73,14 +73,16 @@ def compile_setup(output, work, payload=None):
         os.path.join(HERE, "setup", "Setup.cs"))
 
 
-def build_app(work, version):
+def build_app(work, version, download):
     """Everything that is installed, in work/app."""
-    app, empty = os.path.join(work, "app"), os.path.join(work, "no-downloads")
-    os.makedirs(empty)
+    app, source = os.path.join(work, "app"), "https://api.nuget.org/v3/index.json"
+    if not download:
+        source = os.path.join(work, "no-downloads")
+        os.makedirs(source)
     # .NET stays in separate files, so that an update only needs OURS.
     run("dotnet", "publish", os.path.join("ui", "FastZip.csproj"), "-c", "Release", "--artifacts-path",
         os.path.join(work, "build"), "-o", app, "-p:SelfContained=true", "-p:PublishSingleFile=false",
-        "-p:RestoreSources=" + empty, "-p:NuGetAudit=false", "-p:Version=" + version + ".0")
+        "-p:RestoreSources=" + source, "-p:NuGetAudit=false", "-p:Version=" + version + ".0")
     shutil.copy2(os.path.join(HERE, "fastzip.py"), app)
     shutil.copy2(os.path.join(HERE, "FastZipHere.exe"), app)
     bundle_python(os.path.join(app, "python"))
@@ -89,6 +91,7 @@ def build_app(work, version):
     os.makedirs(os.path.join(app, "licenses"))
     for name in ("LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT"):
         shutil.copy2(os.path.join(notices, name), os.path.join(app, "licenses", "dotnet-" + name))
+    shutil.copy2(os.path.join(HERE, "LICENSE"), os.path.join(app, "licenses", "FastZip-LICENSE.txt"))
 
     with open(os.path.join(work, "types.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(menu.TYPES))
@@ -121,14 +124,13 @@ def make_update(app, output):
 
 
 def main():
-    if len(sys.argv) != 2 or (os.path.isdir(sys.argv[1]) and os.listdir(sys.argv[1])):
+    folders = [a for a in sys.argv[1:] if a != "--download"]
+    if len(folders) != 1 or (os.path.isdir(folders[0]) and os.listdir(folders[0])):
         sys.exit(__doc__)
-    work = os.path.abspath(sys.argv[1])
-    with open(os.path.join(HERE, "ui", "FastZip.csproj"), encoding="utf-8-sig") as f:
-        version = re.search(r"<Version>(\d+\.\d+)\.0</Version>", f.read())[1]
+    work, version = os.path.abspath(folders[0]), make_menu.app_version()
     os.makedirs(os.path.join(work, "menu"))
     make_menu.build(os.path.join(work, "menu"))         # FastZipHere.exe; the menu itself must be signed first
-    app = build_app(work, version)
+    app = build_app(work, version, "--download" in sys.argv)
 
     payload = os.path.join(work, "payload.zip")
     with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

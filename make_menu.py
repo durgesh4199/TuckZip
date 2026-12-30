@@ -7,6 +7,7 @@ Needs Visual Studio with C++ and the Windows SDK. Nothing is downloaded.
 """
 import glob
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -26,6 +27,24 @@ def run(command, **options):
     if done.returncode:
         sys.exit(done.stdout)
     return done.stdout
+
+
+def app_version():
+    """Such as 4.0."""
+    with open(os.path.join(HERE, "ui", "FastZip.csproj"), encoding="utf-8-sig") as f:
+        return re.search(r"<Version>(\d+\.\d+)\.0</Version>", f.read())[1]
+
+
+def details(name, about):
+    """What Windows shows under Properties, Details."""
+    version = app_version() + ".0.0"
+    texts = {"CompanyName": "FastZip", "FileDescription": about, "FileVersion": version, "InternalName": name,
+             "OriginalFilename": name, "ProductName": "FastZip", "ProductVersion": version,
+             "LegalCopyright": "MIT License"}
+    return ('1 VERSIONINFO FILEVERSION {0} PRODUCTVERSION {0} FILEOS 0x40004L FILETYPE 1L\nBEGIN\n'
+            'BLOCK "StringFileInfo"\nBEGIN\nBLOCK "040904b0"\nBEGIN\n{1}END\nEND\n'
+            'BLOCK "VarFileInfo"\nBEGIN\nVALUE "Translation", 0x409, 1200\nEND\nEND\n').format(
+                version.replace(".", ","), "".join(f'VALUE "{k}", "{v}"\n' for k, v in texts.items()))
 
 
 def logo():
@@ -67,6 +86,7 @@ def build(work):
     with open(os.path.join(work, "here.rc"), "w", encoding="utf-8") as f:
         for number, icon in ((1, ("ui", "FastZip.ico")), (2, ("shell", "Archive.ico"))):       # 2 is for archives
             f.write('%d ICON "%s"\n' % (number, os.path.join(HERE, *icon).replace("\\", "\\\\")))
+        f.write(details("FastZipHere.exe", "FastZip Extract Here"))
     print(run(["cmd", "/d", "/c", ".\\build.cmd"], cwd=work).strip())
 
     package = os.path.join(work, "package")
