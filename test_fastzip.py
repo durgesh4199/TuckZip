@@ -426,6 +426,133 @@ class FastZipTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual([n for n in os.listdir(self.dir) if n.startswith("a.fzip")], [])
 
+    def parts(self, archive):
+        return sorted(os.path.join(self.dir, n) for n in os.listdir(self.dir)
+                      if n.startswith(os.path.basename(archive)))
+
+    def test_split_and_join(self):
+        self.sample()
+        limit = 3 * fz.MB + 1
+        for name, options in (("a.fzip", {}), ("m.fzip", {"mode": "maximum"}), ("i.fzip", {"mode": "instant"}),
+                              ("r.fzip", {"recovery": True}), ("p.fzip", {"password": "x", "recovery": True}),
+                              ("z.zip", {}), ("l.zip", {"password": "x"})):
+            with self.subTest(name):
+                archive, password = os.path.join(self.dir, name), options.get("password")
+                made = fz.create([self.src], archive, split=limit, **options)
+                parts = self.parts(archive)
+                self.assertEqual((made.path, made.parts), (parts[0], len(parts)))
+                self.assertEqual(parts, [f"{archive}.{n:03}" for n in range(1, len(parts) + 1)])
+                sizes = list(map(os.path.getsize, parts))
+                self.assertEqual(set(sizes[:-1]), {limit})
+                self.assertEqual(sum(sizes), made.packed)
+                for part in parts[0], parts[-1]:
+                    out = fz.extract(part, os.path.join(self.dir, "out"), password=password)
+                    self.assertEqual(out.problems + made.problems, [])
+                    self.assertTrue(os.path.basename(out.path).startswith(name.split(".")[0]))
+                    self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
+                joined = os.path.join(self.dir, "joined-" + name)       # other programs only put them together
+                with open(joined, "wb") as f:
+                    for part in parts:
+                        with open(part, "rb") as p:
+                            f.write(p.read())
+                self.assertEqual(fz.test(joined, password=password).problems, [])
+                shutil.rmtree(os.path.join(self.dir, "out"))
+
+    def test_split_repairs_and_misses_parts(self):
+        self.put("a.bin", random.Random(1).randbytes(10 * fz.MB))
+        fz.create([self.src], self.zst, split=fz.MB, recovery=True)
+        parts = self.parts(self.zst)
+        with open(parts[2], "r+b") as f:
+            f.write(bytes(100_000))
+        out = fz.extract(parts[0], os.path.join(self.dir, "out"))
+        self.assertTrue(out.repaired)
+        self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
+        with open(parts[4], "r+b") as f:
+            f.truncate(1000)
+        with self.assertRaisesRegex(fz.ArchiveError, "Part 5 .* isn't complete"):
+            fz.extract(parts[0], self.dir)
+        os.remove(parts[4])
+        with self.assertRaisesRegex(fz.ArchiveError, "Part 5 .* is missing"):
+            fz.extract(parts[0], self.dir)
+
+    def test_split_without_the_last_part(self):
+        self.put("a.bin", random.Random(1).randbytes(10 * fz.MB))
+        for name in "a.fzip", "a.zip":
+            fz.create([self.src], os.path.join(self.dir, name), split=fz.MB)
+            parts = self.parts(name)
+            os.remove(parts[-1])
+            try:
+                said = fz.extract(parts[0], self.dir).problems
+            except fz.ArchiveError as e:
+                said = [str(e)]
+            self.assertIn("parts", " ".join(said))
+
+    def test_split_names(self):
+        self.put("a.bin", random.Random(1).randbytes(3 * fz.MB))
+        fz.create([self.src], self.zst, split=fz.MB)
+        self.assertEqual(len(self.parts(self.zst)), 4)
+        fz.create([self.src], self.zst, split=2 * fz.MB)         # doesn't leave parts of the old one
+        self.assertEqual(len(self.parts(self.zst)), 2)
+        small = os.path.join(self.dir, "small.fzip")
+        self.assertEqual(fz.create([self.src], small, split=9 * fz.MB).path, small)
+        self.assertEqual(self.parts(small), [small])
+        with unittest.mock.patch.object(fz, "MOST_PARTS", 2), self.assertRaisesRegex(fz.ArchiveError, "bigger"):
+            fz.create([self.src], os.path.join(self.dir, "many.fzip"), split=fz.MB)
+        self.assertEqual(self.parts("many"), [])
+        each = fz.create_each([self.src], self.dir, split=fz.MB)
+        self.assertEqual((each.archives, each.parts), (1, 4))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "src.fzip.004")))
+
+    def test_look_inside(self):
+        self.sample()
+        want = {n.replace("\\", "/"): data for n, data in tree(self.dir).items() if n.startswith("src")}
+        for name, options in (("a.fzip", {}), ("m.fzip", {"mode": "maximum"}), ("p.fzip", {"password": "x"}),
+                              ("z.zip", {}), ("s.fzip", {"split": 5 * fz.MB})):
+            with self.subTest(name):
+                made = fz.create([self.src], os.path.join(self.dir, name), **options)
+                password = options.get("password")
+                result, entries = fz.listing(made.path, password=password)
+                self.assertEqual({e[0]: None if e[3] == 1 else e[1] for e in entries},
+                                 {n: None if data is None else len(data) for n, data in want.items()})
+                self.assertEqual((result.files, result.problems), (made.files, []))
+                only = ["src/edge/512.bin", "src/हिन्दी", "src/empty folder", "src/text.log"]
+                out = fz.extract(made.path, os.path.join(self.dir, "out"), password=password, only=only, base="src")
+                got = tree(out.path)
+                self.assertEqual(out.problems, [])
+                self.assertEqual(set(got), {"edge", "edge\\512.bin", "हिन्दी", "हिन्दी\\फ़ाइल 😀.txt",
+                                            "empty folder", "text.log"})
+                self.assertEqual(got["text.log"], want["src/text.log"])
+                self.assertEqual(got["edge\\512.bin"], want["src/edge/512.bin"])
+                with self.assertRaises(fz.ArchiveError):
+                    fz.extract(made.path, self.dir, password=password, only=["src/no"])
+
+    def test_pick_a_copy(self):
+        path = os.path.join(self.dir, "a.tar")
+        with tarfile.open(path, "w") as t:
+            for name, data in (("b/x", b"right"), ("a/b/x", b"wrong")):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+            info = tarfile.TarInfo("a/copy")
+            info.type, info.linkname = tarfile.LNKTYPE, "b/x"
+            t.addfile(info)
+        out = fz.extract(path, self.dir, only=["a"], base="a")
+        self.assertEqual(tree(out.path), {"b": None, "b\\x": b"wrong"})
+        self.assertIn("Choose that one too", out.problems[0])
+        out = fz.extract(path, self.dir, only=["a", "b"])
+        self.assertEqual(tree(out.path)["a\\copy"], b"right")
+
+    def test_window_looks_inside(self):
+        self.put("a/b.txt", b"hello")
+        self.put("a/run.exe", b"MZ")
+        fz.create([self.src], self.zst)
+        lines = self.serve({"action": "list", "archive": self.zst})
+        found = next(x for x in lines if x["type"] == "entries")
+        self.assertEqual(dict(zip(found["names"], zip(found["sizes"], found["kinds"])))["src/a/run.exe"], (2, 2))
+        out = self.serve({"action": "extract", "archive": self.zst, "folder": self.dir,
+                          "only": ["src/a/b.txt"], "base": "src/a"})[-1]
+        self.assertEqual(tree(out["path"]), {"b.txt": b"hello"})
+
     def test_archive_inside_source_and_same_names(self):
         self.put("one/x/1.txt", b"1")
         self.put("two/x/2.txt", b"2")

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -28,6 +29,7 @@ public partial class MainWindow : Window
     string? archive, folder, output;
     string? password;                                   // for new archives. Only in memory, like the next one
     string? unlocked;                                   // the password that worked for `archive`
+    int? split;                                         // how big the parts of new archives can be, in MB
     int saveAs = 1;                                     // the type picked last in the save dialog, from 1
     CancellationTokenSource? job;
     CancellationTokenSource? estimating;
@@ -153,7 +155,10 @@ public partial class MainWindow : Window
     }
 
     static bool IsArchive(string path) =>
-        File.Exists(path) && ArchiveTypes.Any(t => path.EndsWith(t, StringComparison.OrdinalIgnoreCase));
+        File.Exists(path) && ArchiveTypes.Any(t => Whole(path).EndsWith(t, StringComparison.OrdinalIgnoreCase));
+
+    /// The name without the number at the end, as in name.fzip.001.
+    static string Whole(string path) => Regex.Replace(path, @"\.[0-9]{3}$", "");
 
     void Add(IEnumerable<string> paths)
     {
@@ -193,12 +198,20 @@ public partial class MainWindow : Window
                 "It opens ZIP, RAR, 7Z, TAR, ZST, XZ, GZ, BZ2, ISO and CAB files.");
             return;
         }
+        string whole = Whole(path), first = whole + ".001";
+        var parts = new List<string>();
+        if (whole != path && File.Exists(first))
+        {
+            path = first;                               // the others are found from this one
+            for (var next = first; File.Exists(next); next = $"{whole}.{parts.Count + 1:000}") parts.Add(next);
+        }
         if (path != archive) unlocked = null;
         archive = path;
+        CloseInside();
         ArchiveIcon.Text = "\uF012";
-        ArchiveName.Text = Path.GetFileName(path);
+        ArchiveName.Text = Path.GetFileName(parts.Count > 0 ? whole : path);
         ArchiveName.ToolTip = path;
-        ArchiveInfo.Text = Format.Size(new FileInfo(path).Length)
+        ArchiveInfo.Text = (parts.Count > 0 ? $"{parts.Count:N0} {(parts.Count == 1 ? "part" : "parts")}  •  {Format.Size(parts.Sum(p => new FileInfo(p).Length))}" : Format.Size(new FileInfo(path).Length))
             + (FromInternet(path) ? "  •  From the internet. If you don't know the sender, scan it first." : "");
         ShowIdle();
         Refresh();
@@ -239,7 +252,7 @@ public partial class MainWindow : Window
         var dialog = new OpenFileDialog
         {
             Title = "Choose an archive",
-            Filter = $"Archives|{string.Join(';', ArchiveTypes.Select(t => "*" + t))}|All files|*.*",
+            Filter = $"Archives|{string.Join(';', ArchiveTypes.Select(t => "*" + t))};*.001|All files|*.*",
         };
         if (dialog.ShowDialog(this) == true) SetArchive(dialog.FileName);
     }
@@ -302,6 +315,9 @@ public partial class MainWindow : Window
         SeparateArea.IsEnabled = idle;
         CompressText.Text = (Each ? $"Compress into {items.Count:N0} archives" : "Compress") + (password != null ? " with password" : "");
         ExtractButton.IsEnabled = ScanButton.IsEnabled = TestButton.IsEnabled = idle && archive != null;
+        LookButton.Visibility = archive != null ? Visibility.Visible : Visibility.Collapsed;
+        LookButton.IsEnabled = InsidePage.IsEnabled = idle;
+        if (inside == null) ExtractText.Text = "Extract";
         var target = folder ?? Path.GetDirectoryName(archive);
         FolderText.Text = target ?? "Same folder as the archive";
         FolderText.ToolTip = target;
@@ -324,6 +340,12 @@ public partial class MainWindow : Window
         var estimate = estimates.GetValueOrDefault(mode);
         var first = items[0];
         var paths = items.Select(i => i.FullPath).ToArray();
+        long? most = split is { } mb ? (long)mb << 20 : null;
+        if (!Each && estimate != null && estimate.Packed / most > 990)
+        {
+            ShowEnd(false, "That would make too many parts", "FastZip makes at most 999 parts. Untick Split into parts and tick it again to choose a bigger size.");
+            return;
+        }
         if (Each)
         {
             var place = new OpenFolderDialog { Title = $"Where to save the {items.Count} archives", InitialDirectory = Path.GetDirectoryName(first.FullPath) ?? "" };
@@ -332,7 +354,7 @@ public partial class MainWindow : Window
             {
                 action = "create_each", paths, folder = place.FolderName, ending = Zip.IsChecked == true ? ZipType : OwnType,
                 mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true, sizes = items.Select(i => i.Size).ToArray(),
-                password,
+                password, split = most,
             }, r => Packed(r, $"{r.Archives:N0} {(r.Archives == 1 ? "archive" : "archives")} made  •  ", $"Saved in {place.FolderName}"));
             return;
         }
@@ -354,10 +376,10 @@ public partial class MainWindow : Window
             ShowEnd(false, "This type can't have a password", $"Save it as {OwnType} or {ZipType}, or untick Password.");
             return;
         }
-        if (File.Exists(target) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
+        if ((File.Exists(target) || split != null && File.Exists(target + ".001")) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         if (!SpaceAt(target, estimate, zip)) return;
-        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true, password },
+        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true, password, split = most },
             r => Packed(r, "", $"Saved as {r.Path}" + (zip && Recovery.IsChecked == true ? "\nWithout recovery data, as ZIP files can't have that." : "")));
     }
 
@@ -369,6 +391,13 @@ public partial class MainWindow : Window
         password = Lock.IsChecked == true ? PasswordWindow.Choose(this) : null;
         Lock.IsChecked = password != null;
         Refresh();
+    }
+
+    void OnSplit(object sender, RoutedEventArgs e)
+    {
+        split = Split.IsChecked == true ? SplitWindow.Choose(this) : null;
+        Split.IsChecked = split != null;
+        Split.Content = split is { } size ? $"Parts of {SplitWindow.Text(size)}" : "Split into parts";
     }
 
     void OnSeparate(object sender, RoutedEventArgs e)
@@ -392,13 +421,16 @@ public partial class MainWindow : Window
         output = r.Path;
         return ($"{start}{Format.Size(r.Original)} is now {Format.Size(r.Packed)}"
             + (saved >= 0.5 ? $"  •  {saved:0}% smaller" : "  •  already compressed, no space saved"),
-            $"Took {Seconds(r.Seconds)}. {(password != null ? "Locked with your password. " : "")}{where}");
+            $"Took {Seconds(r.Seconds)}. {(password != null ? "Locked with your password. " : "")}"
+            + (r.Parts > r.Archives ? $"Split into {r.Parts:N0} parts, so keep them together. " : "") + where);
     }
 
     async void OnExtract(object sender, RoutedEventArgs e)
     {
         var target = folder ?? Path.GetDirectoryName(archive!)!;
-        await Run("Extracting", new Dictionary<string, object?> { ["action"] = "extract", ["archive"] = archive, ["folder"] = target }, r =>
+        var request = new Dictionary<string, object?> { ["action"] = "extract", ["archive"] = archive, ["folder"] = target };
+        AddPicked(request);
+        await Run("Extracting", request, r =>
         {
             output = r.Path;
             return ($"Extracted {r.Files:N0} {(r.Files == 1 ? "file" : "files")}  •  {Format.Size(r.Original)}{(r.Repaired ? "  •  damage repaired" : "")}",
@@ -473,7 +505,7 @@ public partial class MainWindow : Window
         }
     }
 
-    async Task Run(string what, object request, Func<JobResult, (string, string)> describe)
+    async Task Run(string what, object request, Func<JobResult, (string, string)> describe, Action<System.Text.Json.JsonElement>? entries = null)
     {
         job = new();
         estimating?.Cancel();                           // the job needs the whole processor
@@ -486,7 +518,7 @@ public partial class MainWindow : Window
             var asking = request as Dictionary<string, object?>;
             if (asking != null && unlocked != null) asking["password"] = unlocked;
             var result = asking != null
-                ? await Engine.RunAsking(this, asking, OnProgress, job.Token) : await Engine.Run(request, OnProgress, job.Token);
+                ? await Engine.RunAsking(this, asking, OnProgress, job.Token, entries) : await Engine.Run(request, OnProgress, job.Token);
             if (asking != null) unlocked = asking.GetValueOrDefault("password") as string;
             var (headline, detail) = describe(result);
             ShowEnd(result.Threats.Length == 0, headline, detail, result);
@@ -500,7 +532,7 @@ public partial class MainWindow : Window
         }
         catch (EngineException e) { ShowEnd(false, what switch
         {
-            "Compressing" => "Couldn't compress", "Extracting" => "Couldn't extract", "Scanning" => "Couldn't scan for viruses", _ => "This archive has a problem",
+            "Compressing" => "Couldn't compress", "Extracting" => "Couldn't extract", "Scanning" => "Couldn't scan for viruses", "Opening" => "Couldn't look inside", _ => "This archive has a problem",
         }, e.Message); }
         finally
         {
@@ -566,7 +598,8 @@ public partial class MainWindow : Window
         Headline.Text = "Ready";
         Detail.Text = CompressTab.IsChecked == true
             ? items.Count == 0 ? "Add files or a folder to begin." : "Choose a level, then press Compress."
-            : archive == null ? "Choose an archive to begin." : "Press Extract to unpack it.";
+            : archive == null ? "Choose an archive to begin."
+            : inside != null ? "Tick what you want, or extract everything." : "Extract everything, or look inside to pick some files.";
         if (CompressTab.IsChecked == true) ShowSpace();
     }
 
@@ -667,6 +700,10 @@ public partial class MainWindow : Window
         Root.Margin = new Thickness(max ? 8 : 0);       // Windows hangs maximized windows over the edge
         MaxButton.Content = max ? "\uE923" : "\uE922";
     }
+
+    /// On a small screen the list needs the space more than the hint below it.
+    void OnSize(object sender, SizeChangedEventArgs e) =>
+        MoreHint.Visibility = e.NewSize.Height < 780 ? Visibility.Collapsed : Visibility.Visible;
 
     void OnClosing(object? sender, CancelEventArgs e)
     {

@@ -1,0 +1,58 @@
+<Window x:Class="FastZip.SplitWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="FastZip" Icon="FastZip.ico" Width="440" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner" Foreground="{StaticResource Text}" Background="#17202B"
+        FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style TargetType="RadioButton">
+      <Setter Property="Foreground" Value="{StaticResource Text}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,8,0,0"/>
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="AutomationProperties.HelpText" Value="{Binding Tag, RelativeSource={RelativeSource Self}}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="Face" CornerRadius="10" Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="1.5" Padding="14,10">
+              <DockPanel>
+                <Grid Width="20" Height="20" Margin="0,0,12,0">
+                  <Ellipse Stroke="#8A95A3" StrokeThickness="1.5"/>
+                  <Ellipse x:Name="Dot" Stroke="{StaticResource Accent}" StrokeThickness="6" Fill="#0E2233" Opacity="0"/>
+                </Grid>
+                <StackPanel VerticalAlignment="Center">
+                  <ContentPresenter TextElement.FontWeight="SemiBold" TextElement.FontSize="15"/>
+                  <TextBlock Text="{TemplateBinding Tag}" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+              </DockPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Face" Property="Background" Value="{StaticResource SurfaceHover}"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Face" Property="BorderBrush" Value="{StaticResource Accent}"/>
+                <Setter TargetName="Dot" Property="Opacity" Value="1"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <StackPanel Margin="24,20,24,22">
+    <TextBlock Text="Split into parts" FontSize="17" FontWeight="SemiBold"/>
+    <TextBlock Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,8"
+               Text="Makes several smaller files if the archive is bigger than this. To open it again, keep all of them in one folder."/>
+    <RadioButton x:Name="Email" Content="For email" Tag="18 MB each, so one part fits in most emails" Checked="OnPick"/>
+    <RadioButton x:Name="Web" Content="For chats and websites" Tag="100 MB each" Checked="OnPick"/>
+    <RadioButton x:Name="Usb" Content="For older USB sticks" Tag="4 GB each, as many of them can't hold bigger files" Checked="OnPick"/>
+    <RadioButton x:Name="Other" Content="Another size" Tag="Type how big each part can be" Checked="OnPick"/>
+    <StackPanel x:Name="SizeArea" Orientation="Horizontal" Margin="46,10,0,0" Visibility="Collapsed">
+      <TextBox x:Name="Number" Style="{StaticResource FieldBox}" Width="120" MaxLength="7" AutomationProperties.Name="Size of each part in MB" TextChanged="OnNumber"/>
+      <TextBlock Text="MB" VerticalAlignment="Center" Margin="10,0,0,0"/>
+    </StackPanel>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+      <Button Style="{StaticResource Ghost}" Content="Cancel" IsCancel="True" Width="110"/>
+      <Button x:Name="Ok" Style="{StaticResource Primary}" Content="Split" IsDefault="True" Height="44" Width="150" Margin="12,0,0,0" FontSize="15" Click="OnOk"/>
+    </StackPanel>
+  </StackPanel>
+</Window>

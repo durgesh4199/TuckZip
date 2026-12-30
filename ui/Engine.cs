@@ -9,7 +9,7 @@ namespace FastZip;
 
 /// Part (0 to 1) is how far the work is, and Left the seconds it still takes, if that is known.
 record JobProgress(long Done, long Total, string Name, double Part, double? Left);
-record JobResult(string Path, int Files, long Original, long Packed, double Seconds, int Archives, bool Repaired, string[] Problems,
+record JobResult(string Path, int Files, long Original, long Packed, double Seconds, int Archives, int Parts, bool Repaired, string[] Problems,
     string[] Warnings, string[] Threats);
 /// Rates go back to the engine when it compresses the same files, so it knows what to expect.
 record JobEstimate(string Mode, double Seconds, long Packed, double Saved, JsonElement Rates);
@@ -24,11 +24,11 @@ static class Engine
 {
     /// Like Run, for jobs that may need an answer from the user before they can go on.
     public static async Task<JobResult> RunAsking(Window owner, Dictionary<string, object?> request, Action<JobProgress> progress,
-        CancellationToken cancel)
+        CancellationToken cancel, Action<JsonElement>? entries = null)
     {
         while (true)
         {
-            try { return await Run(request, progress, cancel); }
+            try { return await Run(request, progress, cancel, entries: entries); }
             catch (HugeException e) when (!request.ContainsKey("huge"))
             {
                 var text = e.Message + "\n\nOnly go on if you trust where it came from. Unpack it anyway?";
@@ -47,7 +47,7 @@ static class Engine
     }
 
     public static async Task<JobResult> Run(object request, Action<JobProgress> progress, CancellationToken cancel,
-        Action<JobEstimate>? estimate = null)
+        Action<JobEstimate>? estimate = null, Action<JsonElement>? entries = null)
     {
         var home = AppContext.BaseDirectory;
         var bundled = Path.Combine(home, "python", "python.exe");   // comes with the setup file
@@ -103,10 +103,11 @@ static class Engine
                         case "estimate":
                             estimate?.Invoke(new(Text("mode"), m.GetProperty("seconds").GetDouble(), Number("packed"), m.GetProperty("saved").GetDouble(), m.GetProperty("rates").Clone()));
                             break;
+                        case "entries": entries?.Invoke(m); break;
                         case "done":
                             string[] List(string key) => [.. m.GetProperty(key).EnumerateArray().Select(p => p.GetString()!)];
                             result = new(Text("path"), (int)Number("files"), Number("original"), Number("packed"),
-                                m.GetProperty("seconds").GetDouble(), (int)Number("archives"), m.GetProperty("repaired").GetBoolean(),
+                                m.GetProperty("seconds").GetDouble(), (int)Number("archives"), (int)Number("parts"), m.GetProperty("repaired").GetBoolean(),
                                 List("problems"), List("warnings"), List("threats"));
                             break;
                         case "cancelled": cancelled = true; break;

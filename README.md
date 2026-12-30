@@ -20,6 +20,8 @@ processor at once.
 - **Four levels,** from the quickest result to the smallest file.
 - **Right-click to use it.** Compress files, or choose "Extract here" to unpack an archive without opening FastZip.
 - **One archive or many.** Pack everything together, or give each folder its own archive in one go.
+- **Look inside.** See and search the files in an archive, tick the ones you want, and extract only those.
+- **Split big archives** into parts for email or USB sticks. FastZip puts them together again when you extract.
 
 ### Opens almost everything
 
@@ -40,7 +42,7 @@ processor at once.
   missing.
 - **Recovery data.** Tick it when you make an archive, and small damage can be repaired later.
 
-<p align="center"><img src="docs/extract.png" width="620" alt="The Extract tab after a virus scan of a downloaded archive, with the buttons Extract, Scan for Viruses and Check for Damage"></p>
+<p align="center"><img src="docs/inside.png" width="620" alt="The Extract tab showing the files in an archive. Two photos are ticked, and the button says Extract 2 Files"></p>
 
 ## Install
 
@@ -85,6 +87,8 @@ music are already compressed, so they hardly shrink with any program.
 - On Windows 11, double-click an `.fzip` file to look inside it like a folder, unless it has a password. On Windows 10
   it opens in FastZip.
 - You can also save as a **Standard archive**: a `.tar.zst` file, or `.tar.xz` with Maximum.
+- An archive in parts is called `name.fzip.001`, `name.fzip.002` and so on. Keep all parts in one folder, then open the
+  first one with FastZip.
 - Recovery data makes an archive about 5% bigger, and can repair damage of up to about 5% in one place. It doesn't
   replace a second copy of anything important.
 - The virus scan needs Microsoft Defender to be on. No scan can find everything, so only open files you trust.
@@ -102,8 +106,10 @@ music are already compressed, so they hardly shrink with any program.
 | `test_fastzip.py` | Engine tests |
 
 ```
-python fastzip.py c photos.fzip C:\Photos --mode balanced     compress (add --password or --recovery)
-python fastzip.py x photos.fzip -d D:\Restore                extract
+python fastzip.py c photos.fzip C:\Photos --mode balanced    compress (add --password or --recovery)
+python fastzip.py c photos.fzip C:\Photos --split 100        compress into parts of 100 MB
+python fastzip.py l photos.fzip                              list what is inside
+python fastzip.py x photos.fzip -d D:\Restore                extract (add --only NAME for some files)
 python fastzip.py t photos.fzip                              check for damage
 python fastzip.py s photos.fzip                              scan for viruses
 ```

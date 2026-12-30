@@ -211,10 +211,7 @@ static class Installer
             DeleteIfEmpty(ByType + "\\" + type + @"\shell");         // other programs may use these
             DeleteIfEmpty(ByType + "\\" + type);
         }
-        using (var key = Registry.CurrentUser.OpenSubKey(ArchiveType.Classes + ArchiveType.Ending, true))
-            if (key != null && key.GetValue("") as string == ArchiveType.Name) key.DeleteValue("");
-        DeleteIfEmpty(ArchiveType.Classes + ArchiveType.Ending);
-        Registry.CurrentUser.DeleteSubKeyTree(ArchiveType.Classes + ArchiveType.Name, false);
+        ArchiveType.Remove();
         using (var key = Registry.CurrentUser.OpenSubKey(UninstallKey))
             if (key != null && key.GetValue("DesktopShortcut") != null) File.Delete(Desktop);
         File.Delete(StartMenu);

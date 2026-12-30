@@ -33,6 +33,14 @@
       </Setter>
     </Style>
 
+    <Style x:Key="InnerFocus" TargetType="Control">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate><Border Margin="0,0,8,0" CornerRadius="7" BorderThickness="2" BorderBrush="#CCFFFFFF"/></ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
     <Style x:Key="Icon" TargetType="TextBlock">
       <Setter Property="FontFamily" Value="{StaticResource Icons}"/>
       <Setter Property="FontSize" Value="18"/>
@@ -108,6 +116,25 @@
       </Setter>
     </Style>
 
+    <!-- For typing -->
+    <ControlTemplate x:Key="Field" TargetType="Control">
+      <Border x:Name="Face" CornerRadius="9" Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="1.5">
+        <ScrollViewer x:Name="PART_ContentHost" Margin="10,0" VerticalAlignment="Center"/>
+      </Border>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsKeyboardFocused" Value="True">
+          <Setter TargetName="Face" Property="BorderBrush" Value="{StaticResource Accent}"/>
+        </Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate>
+    <Style x:Key="FieldBox" TargetType="TextBox">
+      <Setter Property="Template" Value="{StaticResource Field}"/>
+      <Setter Property="Height" Value="42"/>
+      <Setter Property="FontSize" Value="15"/>
+      <Setter Property="Foreground" Value="{StaticResource Text}"/>
+      <Setter Property="CaretBrush" Value="{StaticResource Text}"/>
+    </Style>
+
     <Style x:Key="IconButton" TargetType="Button" BasedOn="{StaticResource ButtonBase}">
       <Setter Property="FontFamily" Value="{StaticResource Icons}"/>
       <Setter Property="FontSize" Value="14"/>
@@ -153,7 +180,7 @@
                       BorderBrush="{StaticResource Muted}" Background="{StaticResource Surface}">
                 <Path x:Name="Mark" Data="M3.5,8 L6.8,11.2 L12.5,4.8" Stroke="{StaticResource OnAccent}" StrokeThickness="2" Visibility="Collapsed"/>
               </Border>
-              <ContentPresenter Margin="9,0,0,1" VerticalAlignment="Center"/>
+              <ContentPresenter x:Name="Label" Margin="9,0,0,1" VerticalAlignment="Center"/>
             </StackPanel>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
@@ -162,6 +189,13 @@
                 <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Accent}"/>
                 <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
               </Trigger>
+              <Trigger Property="IsChecked" Value="{x:Null}">
+                <Setter TargetName="Box" Property="Background" Value="{StaticResource Accent}"/>
+                <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Accent}"/>
+                <Setter TargetName="Mark" Property="Data" Value="M4,8 H12"/>
+                <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="HasContent" Value="False"><Setter TargetName="Label" Property="Visibility" Value="Collapsed"/></Trigger>
               <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>

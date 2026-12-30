@@ -5,10 +5,12 @@ using Microsoft.Win32;
 
 /// FastZip's own file type, .fzip. Not .zst or .xz: Windows opens those itself, and a second app for them
 /// gives them a blank icon until the user chooses one.
-/// The setup uses this, and FastZip after a small update. menu.py does the same.
+/// Also .001, the first part of a split archive, if no other program opens that.
+/// The setup uses this, and FastZip after a small update. menu.py does the same for .fzip.
 static class ArchiveType
 {
     public const string Classes = @"Software\Classes\", Name = "FastZip.Archive", Ending = ".fzip";
+    const string Part = "FastZip.Part", PartEnding = ".001";
 
     // The part of Windows 11 that shows .tar.zst files as folders. It goes by what is in a file, not by its name.
     const string Folder = "{0C1FD748-B888-443D-9EC3-AD7E22D48808}";
@@ -42,6 +44,33 @@ static class ArchiveType
         }
         using (var key = Registry.CurrentUser.CreateSubKey(Classes + Ending))
             if (string.IsNullOrEmpty(key.GetValue("") as string)) key.SetValue("", Name);       // or another app has it
+        using (var type = Registry.CurrentUser.CreateSubKey(Classes + Part))
+        {
+            type.SetValue("", "First part of an archive");
+            using (var icon = type.CreateSubKey("DefaultIcon"))
+                icon.SetValue("", "\"" + Path.Combine(home, "FastZipHere.exe") + "\",-2");
+            using (var open = type.CreateSubKey(@"shell\open\command"))
+                open.SetValue("", "\"" + Path.Combine(home, "FastZip.exe") + "\" \"%1\"");
+        }
+        bool taken;
+        using (var key = Registry.ClassesRoot.OpenSubKey(PartEnding)) taken = key != null && !string.IsNullOrEmpty(key.GetValue("") as string);
+        if (!taken)
+            using (var key = Registry.CurrentUser.CreateSubKey(Classes + PartEnding)) key.SetValue("", Part);
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static void Remove()
+    {
+        foreach (var pair in new[] { new[] { Ending, Name }, new[] { PartEnding, Part } })
+        {
+            bool empty;
+            using (var key = Registry.CurrentUser.OpenSubKey(Classes + pair[0], true))
+            {
+                if (key != null && key.GetValue("") as string == pair[1]) key.DeleteValue("");
+                empty = key != null && key.SubKeyCount == 0 && key.ValueCount == 0;     // other programs may use it
+            }
+            if (empty) Registry.CurrentUser.DeleteSubKey(Classes + pair[0], false);
+            Registry.CurrentUser.DeleteSubKeyTree(Classes + pair[1], false);
+        }
     }
 }
