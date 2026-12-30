@@ -297,6 +297,58 @@ class FastZipTests(unittest.TestCase):
                 self.assertEqual(os.listdir(self.dir), before)
                 self.assertEqual(fz.extract(path, self.dir, huge=True).original, 8 * fz.MB)
 
+    def test_password_round_trip(self):
+        self.sample()
+        secret = "correct horse पासवर्ड"
+        for mode in fz.MODES:
+            for recovery in (False, True):
+                with self.subTest(mode, recovery=recovery):
+                    fz.create([self.src], self.zst, mode, recovery=recovery, password=secret)
+                    with open(self.zst, "rb") as f:
+                        self.assertNotIn(b"text.log", f.read())
+                    for wrong, given in ((None, False), ("", True), ("Correct horse", True)):
+                        with self.assertRaises(fz.Locked) as e:
+                            fz.extract(self.zst, self.dir, password=wrong)
+                        self.assertEqual(e.exception.wrong, given)
+                    self.assertGreater(fz.test(self.zst, password=secret).files, 0)
+                    out = fz.extract(self.zst, os.path.join(self.dir, "out"), password=secret)
+                    self.assertEqual(out.problems, [])
+                    self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
+
+    def test_password_archive_notices_changes(self):
+        self.sample()
+        fz.create([self.src], self.zst, password="p")
+        with open(self.zst, "rb") as f:
+            good = f.read()
+        for at in (3, 20, 60, len(good) // 2, len(good) - 100):
+            self.damage(self.zst, at, 1)
+            with self.subTest(at=at):
+                if at < fz.LOCK_SIZE:            # the second head takes over
+                    self.assertEqual(fz.test(self.zst, password="p").problems, [])
+                else:
+                    with self.assertRaises(fz.Damaged):
+                        fz.test(self.zst, password="p")
+            with open(self.zst, "wb") as f:
+                f.write(good)
+        fz.create([self.src], self.zst, recovery=True, password="p")
+        self.damage(self.zst, os.path.getsize(self.zst) // 2, 5000)
+        self.assertTrue(fz.test(self.zst, password="p").repaired)
+
+    def test_password_zip(self):
+        self.sample()
+        path = os.path.join(self.dir, "z.zip")
+        for mode in fz.MODES:
+            with self.subTest(mode):
+                fz.create([self.src], path, mode, password="Correct-horse 1")
+                with self.assertRaises(fz.Locked):
+                    fz.extract(path, self.dir)
+                with self.assertRaises(fz.Locked):
+                    fz.extract(path, self.dir, password="wrong")
+                # Reading is done by libarchive, so this also shows that others can open it.
+                out = fz.extract(path, os.path.join(self.dir, "out"), password="Correct-horse 1")
+                self.assertEqual(out.problems, [])
+                self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
+
     def test_join_crc(self):
         data = random.Random(4).randbytes(100_000)
         for cut in (0, 1, 777, 99_999, 100_000):

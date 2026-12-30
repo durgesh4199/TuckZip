@@ -26,6 +26,8 @@ public partial class MainWindow : Window
 
     readonly ObservableCollection<Item> items = [];
     string? archive, folder, output;
+    string? password;                                   // for new archives. Only in memory, like the next one
+    string? unlocked;                                   // the password that worked for `archive`
     int saveAs = 1;                                     // the type picked last in the save dialog, from 1
     CancellationTokenSource? job;
     CancellationTokenSource? estimating;
@@ -191,6 +193,7 @@ public partial class MainWindow : Window
                 "It opens ZIP, RAR, 7Z, TAR, ZST, XZ, GZ, BZ2, ISO and CAB files.");
             return;
         }
+        if (path != archive) unlocked = null;
         archive = path;
         ArchiveIcon.Text = "\uF012";
         ArchiveName.Text = Path.GetFileName(path);
@@ -297,7 +300,7 @@ public partial class MainWindow : Window
         Recovery.IsEnabled = !(Each && Zip.IsChecked == true);         // not possible in a ZIP file
         Zip.Visibility = Each ? Visibility.Visible : Visibility.Collapsed;
         SeparateArea.IsEnabled = idle;
-        CompressText.Text = Each ? $"Compress into {items.Count:N0} archives" : "Compress";
+        CompressText.Text = (Each ? $"Compress into {items.Count:N0} archives" : "Compress") + (password != null ? " with password" : "");
         ExtractButton.IsEnabled = ScanButton.IsEnabled = TestButton.IsEnabled = idle && archive != null;
         var target = folder ?? Path.GetDirectoryName(archive);
         FolderText.Text = target ?? "Same folder as the archive";
@@ -329,14 +332,16 @@ public partial class MainWindow : Window
             {
                 action = "create_each", paths, folder = place.FolderName, ending = Zip.IsChecked == true ? ZipType : OwnType,
                 mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true, sizes = items.Select(i => i.Size).ToArray(),
+                password,
             }, r => Packed(r, $"{r.Archives:N0} {(r.Archives == 1 ? "archive" : "archives")} made  •  ", $"Saved in {place.FolderName}"));
             return;
         }
         var name = first.IsFolder ? Path.GetFileName(first.FullPath) : Path.GetFileNameWithoutExtension(first.FullPath);
         var dialog = new SaveFileDialog
         {
-            Title = "Save archive as", FilterIndex = saveAs,
-            Filter = $"FastZip archive (*{OwnType})|*{OwnType}|ZIP file, opens on any PC (*{ZipType})|*{ZipType}|Standard archive (*{standard})|*{standard}", OverwritePrompt = false, AddExtension = false,
+            Title = "Save archive as", FilterIndex = password != null && saveAs == 3 ? 1 : saveAs,
+            Filter = $"FastZip archive (*{OwnType})|*{OwnType}|ZIP file, {(password == null ? "opens on any PC" : "file names stay visible")} (*{ZipType})|*{ZipType}"
+                + (password == null ? $"|Standard archive (*{standard})|*{standard}" : ""), OverwritePrompt = false, AddExtension = false,
             FileName = name is "" or null ? "archive" : name,
             InitialDirectory = Path.GetDirectoryName(first.FullPath) ?? "",
         };
@@ -344,15 +349,27 @@ public partial class MainWindow : Window
         saveAs = dialog.FilterIndex;
         var target = WithType(dialog.FileName, saveAs == 2 ? ZipType : saveAs == 3 ? standard : OwnType, standard);
         var zip = target.EndsWith(ZipType, StringComparison.OrdinalIgnoreCase);
+        if (password != null && !zip && !target.EndsWith(OwnType, StringComparison.OrdinalIgnoreCase))
+        {
+            ShowEnd(false, "This type can't have a password", $"Save it as {OwnType} or {ZipType}, or untick Password.");
+            return;
+        }
         if (File.Exists(target) && MessageBox.Show(this, $"{Path.GetFileName(target)} already exists.\nReplace it?", "FastZip",
                 MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         if (!SpaceAt(target, estimate, zip)) return;
-        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true },
+        await Run("Compressing", new { action = "create", paths, archive = target, mode, rates = estimate?.Rates, recovery = Recovery.IsChecked == true, password },
             r => Packed(r, "", $"Saved as {r.Path}" + (zip && Recovery.IsChecked == true ? "\nWithout recovery data, as ZIP files can't have that." : "")));
     }
 
     /// Whether each item in the list gets its own archive.
     bool Each => Separate.IsChecked == true && items.Count > 1;
+
+    void OnLock(object sender, RoutedEventArgs e)
+    {
+        password = Lock.IsChecked == true ? PasswordWindow.Choose(this) : null;
+        Lock.IsChecked = password != null;
+        Refresh();
+    }
 
     void OnSeparate(object sender, RoutedEventArgs e)
     {
@@ -375,7 +392,7 @@ public partial class MainWindow : Window
         output = r.Path;
         return ($"{start}{Format.Size(r.Original)} is now {Format.Size(r.Packed)}"
             + (saved >= 0.5 ? $"  •  {saved:0}% smaller" : "  •  already compressed, no space saved"),
-            $"Took {Seconds(r.Seconds)}. {where}");
+            $"Took {Seconds(r.Seconds)}. {(password != null ? "Locked with your password. " : "")}{where}");
     }
 
     async void OnExtract(object sender, RoutedEventArgs e)
@@ -396,7 +413,7 @@ public partial class MainWindow : Window
             : ("No threats found", $"Microsoft Defender checked {r.Files:N0} {(r.Files == 1 ? "file" : "files")}. No scan can find everything, so only open files you trust."));
 
     async void OnTest(object sender, RoutedEventArgs e) =>
-        await Run("Checking", new { action = "test", archive }, r => (r.Repaired ? "Damaged, but it can be repaired" : "No damage found",
+        await Run("Checking", new Dictionary<string, object?> { ["action"] = "test", ["archive"] = archive }, r => (r.Repaired ? "Damaged, but it can be repaired" : "No damage found",
             r.Repaired ? "Extract it to get your files back, then make a new archive." : r.Files > 0 ? $"All {r.Files:N0} files can be read." : "Everything in it can be read."));
 
     static string Seconds(double s) => s < 60 ? $"{s:0.0} seconds" : $"{Format.Time(s)} minutes";
@@ -466,8 +483,11 @@ public partial class MainWindow : Window
         Refresh();
         try
         {
-            var result = request is Dictionary<string, object?> asking
+            var asking = request as Dictionary<string, object?>;
+            if (asking != null && unlocked != null) asking["password"] = unlocked;
+            var result = asking != null
                 ? await Engine.RunAsking(this, asking, OnProgress, job.Token) : await Engine.Run(request, OnProgress, job.Token);
+            if (asking != null) unlocked = asking.GetValueOrDefault("password") as string;
             var (headline, detail) = describe(result);
             ShowEnd(result.Threats.Length == 0, headline, detail, result);
         }

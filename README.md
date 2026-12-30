@@ -22,6 +22,7 @@ processor at once.
 - **Helps when an archive is damaged.** It rescues the files that are still fine. Tick "Recovery data" when you make an archive, and small damage can be repaired.
 - **Careful with downloads.** Extracted files keep Windows' "from the internet" warning, disguised files such as
   `photo.jpg.exe` are pointed out, and FastZip asks before a tiny archive fills your drive.
+- **Passwords.** Lock an archive with AES-256 encryption. FastZip also opens ZIP files that have a password.
 - **Scan for viruses** with Microsoft Defender before you extract.
 - **Works offline.** Your files stay on your PC.
 - **Tells you about updates.** When it opens, FastZip asks GitHub if there is a newer version, and shows an Update
@@ -50,7 +51,9 @@ music are already compressed, so they hardly shrink with any program.
 
 ## Good to know
 
-- FastZip can't open password-protected archives or add passwords.
+- If you forget the password of an archive, nobody can get the files back. An `.fzip` file hides the file names too. In
+  a ZIP they stay visible, and File Explorer may not open it, but 7-Zip and WinRAR can.
+- FastZip can't open RAR or 7Z files that have a password.
 - Some RAR files made with a very large dictionary (over 64 MB) also need WinRAR to be installed.
 - New archives are `.fzip` files. On Windows 11, double-click one to look inside it like a folder. On Windows 10 it
   opens in FastZip.

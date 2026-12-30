@@ -16,6 +16,7 @@ import bisect
 import bz2
 import contextlib
 import ctypes
+import functools
 import gzip
 import heapq
 import itertools
@@ -32,6 +33,7 @@ import sys
 import tarfile
 import threading
 import time
+import unicodedata
 import zipfile
 import zlib
 from collections import deque
@@ -64,7 +66,7 @@ VIA_WINDOWS = ((0, b"Rar!\x1a\x07"), (0, b"7z\xbc\xaf\x27\x1c"), (0, b"MSCF"), (
 SINGLE = ((b"\x1f\x8b", gzip.open), (b"BZh", bz2.open), (b"\xfd7zXZ\0", lzma.open),
           (b"\x28\xb5\x2f\xfd", zstd.open))
 UNRAR = os.path.join(os.environ.get("ProgramFiles", ""), "WinRAR", "UnRAR.exe")
-LOCKED = "This archive is password protected, which FastZip can't open."
+LOCKED = "This archive has a password. FastZip can only open those in FZIP and ZIP files."
 BINARY = getattr(os, "O_BINARY", 0)
 P = zstd.CompressionParameter
 
@@ -787,12 +789,14 @@ def _pack_found(pool, paths, skip, mode, meter, big, problems):
 
 
 def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, rates=None, leave_out=(),
-           recovery=False):
+           recovery=False, password=None):
     """Compress files and folders into a new archive. `rates` can come from estimate().
     `recovery` adds data that can repair the archive if a small part of it gets damaged later."""
     mode_name, mode = mode, MODES[mode]
     if archive.lower().endswith(".zip"):
-        return _create_zip(paths, archive, mode_name, progress, cancel or threading.Event(), leave_out)
+        return _create_zip(paths, archive, mode_name, progress, cancel or threading.Event(), leave_out, password)
+    if password and not archive.lower().endswith(OWN_TYPE):
+        raise ArchiveError(f"Only {OWN_TYPE} and .zip files can have a password.")
     if not archive.lower().endswith((OWN_TYPE, mode.standard_type)):
         raise ArchiveError(f"The archive name must end with {OWN_TYPE} or .zip, "
                            f"or with {mode.standard_type} in the {mode_name} mode.")
@@ -822,7 +826,8 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, 
         results = _in_order(pool, workers, lambda chunk: _pack(chunk, mode, meter), chunks, meter)
     table = []
     try:
-        with open(partial, "wb") as out:
+        with open(partial, "wb") as file:
+            out = _Locker(file, password) if password else file
             for packed, size, tally in results:
                 out.write(packed)
                 table.append((len(packed), size))
@@ -834,10 +839,12 @@ def create(paths, archive, mode="balanced", progress=_no_progress, cancel=None, 
                 body = b"".join(struct.pack("<II", *row) for row in table)
                 body += struct.pack("<IBI", len(table), 0, SEEK_MAGIC)
                 out.write(struct.pack("<II", SKIP_MAGIC, len(body)) + body)
+            if password:
+                out.finish()
         if mode.stream and not result.files and table[0][1] == 1024 and not result.problems:
             raise ArchiveError("Nothing to compress.")
         if recovery:
-            _add_recovery(partial, mode.xz, cancel,
+            _add_recovery(partial, mode.xz and not password, cancel,
                           lambda: progress(meter.total, meter.total, "adding recovery data", 1, None))
         progress(meter.total, meter.total, "", 1, 0)
         os.replace(partial, target)
@@ -877,7 +884,7 @@ def _join_crc(first, second, size):
     return _multiply(shift, first) ^ second
 
 
-def _pack_zip(chunk, level, meter):
+def _pack_zip(chunk, level, meter, password):
     """Read and compress the files in a chunk, each on its own. Runs in a worker thread."""
     done, problems = [], []
     reading, packing = _ChunkMeter(meter, chunk, chunk.reading), _ChunkMeter(meter, chunk, chunk.work - chunk.reading)
@@ -910,14 +917,19 @@ def _pack_zip(chunk, level, meter):
         packed, method = b"".join(packed), zipfile.ZIP_DEFLATED
         if start == 0 and last and len(packed) >= len(data):
             packed, method = data, zipfile.ZIP_STORED
+        if password and start == 0 and last:     # pieces of a big file have to be encrypted in order
+            lock = _ZipLock(password)
+            packed = lock.start + lock.add(packed) + lock.finish()
         done.append((name, st, start, last, zlib.crc32(data), len(data), packed, method))
     meter.end(chunk)
     return done, problems
 
 
-def _create_zip(paths, archive, mode, progress, cancel, leave_out):
+def _create_zip(paths, archive, mode, progress, cancel, leave_out, password=None):
     """create() for .zip. Python's zipfile module writes the headers, but it can't use several threads."""
-    start, result, target = time.perf_counter(), Result(archive), _long(archive)
+    start, result, target, lock = time.perf_counter(), Result(archive), _long(archive), None
+    if password and not password.isascii():      # programs don't agree on how to read those
+        raise ArchiveError("For a ZIP file, use only English letters, digits and symbols in the password.")
     partial = target + ".partial"
     skip = {os.path.normcase(path) for path in (target, partial, *map(_long, leave_out))}
     folders, files = _scan(paths, skip, result.problems, cancel)
@@ -930,7 +942,7 @@ def _create_zip(paths, archive, mode, progress, cancel, leave_out):
         meter.add(chunk, min(workers, len(chunks)))
     meter.complete = True
     pool = ThreadPoolExecutor(workers)
-    results = _in_order(pool, workers, lambda chunk: _pack_zip(chunk, ZIP_LEVELS[mode], meter), chunks, meter)
+    results = _in_order(pool, workers, lambda chunk: _pack_zip(chunk, ZIP_LEVELS[mode], meter, password), chunks, meter)
 
     def entry(name, st):
         when = time.localtime(max(0, st.st_mtime))[:6]
@@ -954,8 +966,24 @@ def _create_zip(paths, archive, mode, progress, cancel, leave_out):
                 for name, st, at, last, crc, size, packed, method in done:
                     if at == 0:
                         info, large = entry(name, st), max(st.st_size, size) >= 1 << 31
+                        if password:
+                            if not last:
+                                lock = _ZipLock(password)
+                                packed = lock.start + lock.add(packed)
+                            # Type 99 means encrypted, and the real one is in here. There is no CRC, as it would
+                            # give something away. 0x9901 is the number of this record, 2 the version, 3 AES-256.
+                            info.extra = struct.pack("<HHH2sBH", 0x9901, 7, 2, b"AE", 3, method)
+                            info.flag_bits |= 1
+                            info.extract_version = info.create_version = 51
+                            method = 99
                         info.compress_type, info.CRC, info.file_size, info.compress_size = method, crc, size, len(packed)
+                        if password:
+                            info.CRC = 0
                         out.write(info.FileHeader(large))
+                    elif password:
+                        packed = lock.add(packed) + (lock.finish() if last else b"")
+                        info.file_size += size
+                        info.compress_size += len(packed)
                     else:
                         info.CRC = _join_crc(info.CRC, crc, size)
                         info.file_size += size
@@ -1001,7 +1029,7 @@ def _new_name(folder, path, ending):
 
 
 def create_each(paths, folder, ending=OWN_TYPE, mode="balanced", progress=_no_progress, cancel=None, rates=None,
-                sizes=None, recovery=False):
+                sizes=None, recovery=False, password=None):
     """Compress each of `paths` into an archive of its own in `folder`. Never overwrites. `sizes` are the
     bytes in each, as far as known, and only used for the progress."""
     start, result, made = time.perf_counter(), Result(folder, archives=0), []
@@ -1024,7 +1052,7 @@ def create_each(paths, folder, ending=OWN_TYPE, mode="balanced", progress=_no_pr
 
         archive = _new_name(folder, path, ending)
         try:
-            one = create([path], archive, mode, report, cancel, rates, made, recovery)
+            one = create([path], archive, mode, report, cancel, rates, made, recovery, password)
         except (ArchiveError, OSError) as e:
             if isinstance(e, OSError) and e.errno == 28:
                 raise ArchiveError(f"There is no space left on {_drive(folder)}. {len(made)} of {len(paths)} "
@@ -1362,6 +1390,265 @@ class _Mended:
         return data
 
 
+# ---------------------------------------------------------------- passwords
+#
+# All encryption is done by Windows (bcrypt.dll). An .fzip file with a password is an ordinary one, encrypted as
+# a whole, so the names in it are hidden too:
+#
+#     head | pieces of 1 MB, each with a 16 byte tag | the same head again
+#
+# The key comes from the password and a random salt (PBKDF2 with SHA-512), and each piece is encrypted with it by
+# AES-256-GCM. Its nonce is the number of the piece, and whether it is the last. No two archives share a key, so
+# no nonce is used twice with one. The tags reveal any change, and pieces that were moved or cut off.
+# ZIP files use what WinZip came up with, as that is what other programs can open.
+
+LOCK = b"FastZip locked 1"
+LOCK_HEAD = struct.Struct("<16s16s8sIQ")         # LOCK, salt, check, rounds, size of what is inside
+LOCK_SIZE = LOCK_HEAD.size + 4
+ROUNDS = 600_000                                 # so that trying many passwords takes long
+TAG = 16
+
+
+class Locked(ArchiveError):
+    """A password is needed, or the one given is `wrong`."""
+
+    def __init__(self, wrong=False):
+        super().__init__("That password isn't right." if wrong else "This archive needs a password.")
+        self.wrong = wrong
+
+
+class _GcmInfo(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_ulong), ("version", ctypes.c_ulong),
+                ("nonce", ctypes.c_char_p), ("nonce_size", ctypes.c_ulong),
+                ("extra", ctypes.c_void_p), ("extra_size", ctypes.c_ulong),
+                ("tag", ctypes.c_void_p), ("tag_size", ctypes.c_ulong),
+                ("mac", ctypes.c_void_p), ("mac_size", ctypes.c_ulong),
+                ("extra_total", ctypes.c_ulong), ("data_total", ctypes.c_ulonglong), ("flags", ctypes.c_ulong)]
+
+
+@functools.cache
+def _bcrypt():
+    lib = ctypes.WinDLL("bcrypt")
+    pointer, number = ctypes.c_void_p, ctypes.c_ulong
+    crypt = (pointer, pointer, number, pointer, pointer, number, pointer, number, pointer, number)
+    for name, takes in {
+            "OpenAlgorithmProvider": (pointer, ctypes.c_wchar_p, pointer, number),
+            "SetProperty": (pointer, ctypes.c_wchar_p, pointer, number, number),
+            "GenerateSymmetricKey": (pointer, pointer, pointer, number, pointer, number, number),
+            "DestroyKey": (pointer,), "Encrypt": crypt, "Decrypt": crypt,
+            "DeriveKeyPBKDF2": (pointer, pointer, number, pointer, number, ctypes.c_ulonglong, pointer, number, number),
+            "CreateHash": (pointer, pointer, pointer, number, pointer, number, number),
+            "HashData": (pointer, pointer, number, number), "FinishHash": (pointer, pointer, number, number),
+            "DestroyHash": (pointer,)}.items():
+        function = getattr(lib, "BCrypt" + name)
+        function.restype, function.argtypes = number, takes
+    return lib
+
+
+def _crypt(name, *arguments):
+    if code := getattr(_bcrypt(), "BCrypt" + name)(*arguments):
+        raise ArchiveError(f"Windows couldn't encrypt or decrypt this ({name}, {code:#x}).")
+
+
+@functools.cache
+def _algorithm(name, mode=None):
+    """`mode` is how AES blocks are chained. Without one, `name` is a hash that takes a key."""
+    handle = ctypes.c_void_p()
+    _crypt("OpenAlgorithmProvider", ctypes.byref(handle), name, None, 0 if mode else 8)
+    if mode:
+        text = ctypes.create_unicode_buffer(mode)
+        _crypt("SetProperty", handle, "ChainingMode", text, ctypes.sizeof(text), 0)
+    return handle
+
+
+def _derive(hash_name, password, salt, rounds, size):
+    secret, out = unicodedata.normalize("NFC", password).encode("utf-8", "surrogatepass"), ctypes.create_string_buffer(size)
+    _crypt("DeriveKeyPBKDF2", _algorithm(hash_name), secret, len(secret), salt, len(salt), rounds, out, size, 0)
+    return out.raw
+
+
+class _Aes:
+    """An AES-256 key. Only one thread at a time may use it."""
+
+    def __init__(self, secret, mode):
+        self.handle = ctypes.c_void_p()
+        _crypt("GenerateSymmetricKey", _algorithm("AES", mode), ctypes.byref(self.handle), None, 0, secret, 32, 0)
+
+    def __del__(self):
+        if self.handle:
+            _bcrypt().BCryptDestroyKey(self.handle)
+
+    def blocks(self, data):
+        """Encrypt every 16 bytes on their own. Only used on counters."""
+        out, done = ctypes.create_string_buffer(len(data)), ctypes.c_ulong()
+        _crypt("Encrypt", self.handle, data, len(data), None, None, 0, out, len(data), ctypes.byref(done), 0)
+        return out.raw
+
+    def seal(self, nonce, data):
+        """Returns the encrypted data and its tag."""
+        out, tag, done = ctypes.create_string_buffer(len(data) or 1), ctypes.create_string_buffer(TAG), ctypes.c_ulong()
+        info = _GcmInfo(ctypes.sizeof(_GcmInfo), 1, nonce, len(nonce), tag=ctypes.addressof(tag), tag_size=TAG)
+        _crypt("Encrypt", self.handle, data, len(data), ctypes.byref(info), None, 0, out, len(data),
+               ctypes.byref(done), 0)
+        return out.raw[:len(data)] + tag.raw
+
+    def unseal(self, nonce, data):
+        """The opposite of seal(). None if anything was changed."""
+        size = len(data) - TAG
+        if size < 0:
+            return None
+        out, tag = ctypes.create_string_buffer(size or 1), ctypes.create_string_buffer(data[size:], TAG)
+        done = ctypes.c_ulong()
+        info = _GcmInfo(ctypes.sizeof(_GcmInfo), 1, nonce, len(nonce), tag=ctypes.addressof(tag), tag_size=TAG)
+        code = _bcrypt().BCryptDecrypt(self.handle, data[:size], size, ctypes.byref(info), None, 0, out, size,
+                                       ctypes.byref(done), 0)
+        if code == 0xC000A002:                   # STATUS_AUTH_TAG_MISMATCH
+            return None
+        if code:
+            raise ArchiveError(f"Windows couldn't decrypt this ({code:#x}).")
+        return out.raw[:size]
+
+
+def _nonce(number, last):
+    return struct.pack("<QI", number, last)
+
+
+class _Locker:
+    """A file to write an archive to, which encrypts it."""
+
+    def __init__(self, out, password):
+        self.out, self.salt, self.size, self.number, self.waiting = out, os.urandom(16), 0, 0, bytearray()
+        secret = _derive("SHA512", password, self.salt, ROUNDS, 40)
+        self.key, self.check = _Aes(secret[:32], "ChainingModeGCM"), secret[32:]
+        out.write(bytes(LOCK_SIZE))              # the size isn't known yet
+
+    def write(self, data):
+        self.waiting += data
+        self.size += len(data)
+        while len(self.waiting) > MB:            # keeps something back for the last piece
+            self._piece(bytes(self.waiting[:MB]), False)
+            del self.waiting[:MB]
+
+    def _piece(self, data, last):
+        self.out.write(self.key.seal(_nonce(self.number, last), data))
+        self.number += 1
+
+    def finish(self):
+        self._piece(bytes(self.waiting), True)
+        head = LOCK_HEAD.pack(LOCK, self.salt, self.check, ROUNDS, self.size)
+        head += struct.pack("<I", zlib.crc32(head))
+        self.out.write(head)
+        self.out.seek(0)
+        self.out.write(head)
+
+
+class _Unlocked:
+    """What is inside an archive with a password, as a file. Raises Damaged for parts that were changed."""
+
+    def __init__(self, f, head, password, recovery):
+        self.f, self.recovery, self.at, self.number, self.piece = f, recovery, 0, None, b""
+        _, salt, check, rounds, self.size = head
+        if password is None:
+            raise Locked
+        secret = _derive("SHA512", password, salt, rounds, 40) if password else b""
+        if secret[32:] != check:
+            raise Locked(wrong=True)
+        self.key = _Aes(secret[:32], "ChainingModeGCM")
+        self.last = (self.size - 1) // MB
+
+    @staticmethod
+    def head(data):
+        """The unpacked head, or None if this isn't one."""
+        data = data[:LOCK_SIZE]
+        if len(data) == LOCK_SIZE and data.startswith(LOCK) and \
+                struct.unpack("<I", data[-4:])[0] == zlib.crc32(data[:-4]):
+            head = LOCK_HEAD.unpack(data[:-4])
+            if 0 < head[3] <= 20 * ROUNDS and head[4]:
+                return head
+        return None
+
+    @staticmethod
+    def whole(head):
+        """How big the archive should be."""
+        return 2 * LOCK_SIZE + head[4] + math.ceil(head[4] / MB) * TAG
+
+    def _load(self, number):
+        if number != self.number:
+            at, size = LOCK_SIZE + number * (MB + TAG), min(MB, self.size - number * MB) + TAG
+            self.f.seek(at)
+            nonce = _nonce(number, number == self.last)
+            piece = self.key.unseal(nonce, self.f.read(size))
+            if piece is None and self.recovery and (fixed := self.recovery.read(at, size)):
+                piece = self.key.unseal(nonce, fixed)
+            if piece is None:
+                raise Damaged("The archive is damaged.")
+            self.number, self.piece = number, piece
+        return self.piece
+
+    def read(self, n=-1):
+        end = self.size if n is None or n < 0 else min(self.at + n, self.size)
+        parts = []
+        while self.at < end:
+            number, start = divmod(self.at, MB)
+            part = self._load(number)[start:start + end - self.at]
+            parts.append(part)
+            self.at += len(part)
+        return b"".join(parts)
+
+    def seek(self, at, whence=0):
+        self.at = max(0, at + (0, self.at, self.size)[whence])
+        return self.at
+
+    def tell(self):
+        return self.at
+
+
+@functools.lru_cache(16)
+def _counters(block):
+    """What ZIP encryption makes its key stream from, for one MB of a file: 1, 2, 3 ... in 16 bytes each."""
+    count = MB // 16
+    numbers = array.array("Q", bytes(MB))
+    numbers[::2] = array.array("Q", range(block * count + 1, (block + 1) * count + 1))
+    return numbers.tobytes()
+
+
+class _ZipLock:
+    """Encrypts one file for a ZIP: AES-256 in counter mode, and then a checksum with a key (HMAC-SHA1)."""
+
+    EXTRA = 16 + 2 + 10                          # bytes that a file gets bigger
+
+    def __init__(self, password):
+        salt = os.urandom(16)
+        secret = _derive("SHA1", password, salt, 1000, 66)
+        self.key, self.start, self.at = _Aes(secret[:32], "ChainingModeECB"), salt + secret[64:], 0
+        self.hash = ctypes.c_void_p()
+        _crypt("CreateHash", _algorithm("SHA1"), ctypes.byref(self.hash), None, 0, secret[32:64], 32, 0)
+
+    def __del__(self):
+        if getattr(self, "hash", None):
+            _bcrypt().BCryptDestroyHash(self.hash)
+
+    def add(self, data):
+        out, view = [], memoryview(data)
+        while view:
+            block, skip = divmod(self.at, MB)
+            part = view[:MB - skip]
+            view = view[len(part):]
+            first = skip // 16 * 16
+            stream = self.key.blocks(_counters(block)[first:(skip + len(part) + 15) // 16 * 16])[skip - first:]
+            mixed = int.from_bytes(part, "little") ^ int.from_bytes(stream[:len(part)], "little")
+            mixed = mixed.to_bytes(len(part), "little")
+            _crypt("HashData", self.hash, mixed, len(mixed), 0)
+            out.append(mixed)
+            self.at += len(part)
+        return b"".join(out)
+
+    def finish(self):
+        out = ctypes.create_string_buffer(20)
+        _crypt("FinishHash", self.hash, out, 20, 0)
+        return out.raw[:10]
+
+
 # ----------------------------------------------------------------- extracting
 
 def _read_table(f, end):
@@ -1471,7 +1758,11 @@ class _Unpacker:
             while len(self.pending) <= self.workers and (row := next(self.rows, None)):
                 offset, packed, size = row
                 self.f.seek(offset)
-                self.pending.append((self.pool.submit(self._unpack, offset, self.f.read(packed), packed, size), size))
+                try:
+                    data = self.f.read(packed)
+                except Damaged:                  # from _Unlocked
+                    data = b""
+                self.pending.append((self.pool.submit(self._unpack, offset, data, packed, size), size))
             if not self.pending:
                 return False
             job, size = self.pending.popleft()
@@ -1936,9 +2227,6 @@ def _walk_zip(z, writer, progress, cancel):
             raise _Lost from e
         finished.append(item)
 
-    for i in items:
-        if i.flag_bits & 1:
-            raise ArchiveError(LOCKED)
     writer.expect(meter.total)
     try:
         for i in items:
@@ -1992,6 +2280,8 @@ def _windows_library():
             ("read_support_format_7zip", small, pointer),
             ("read_support_format_iso9660", small, pointer),
             ("read_support_format_cab", small, pointer),
+            ("read_support_format_zip", small, pointer),
+            ("read_add_passphrase", small, pointer, ctypes.c_char_p),
             ("read_open_filenames_w", small, pointer, ctypes.POINTER(text), ctypes.c_size_t),
             ("read_next_header", small, pointer, ctypes.POINTER(pointer)),
             ("read_data", big, pointer, pointer, ctypes.c_size_t),
@@ -2010,8 +2300,8 @@ def _windows_library():
     return lib
 
 
-def _walk_windows(paths, writer, progress, cancel):
-    """RAR, 7z, ISO and CAB. `paths` are the parts if it is a split archive."""
+def _walk_windows(paths, writer, progress, cancel, password=None):
+    """RAR, 7z, ISO and CAB. `paths` are the parts if it is a split archive. With a `password`, it is a ZIP."""
     lib, buffer, entry = _windows_library(), ctypes.create_string_buffer(MB), ctypes.c_void_p()
     a, total, name = lib.archive_read_new(), sum(map(os.path.getsize, paths)), ""
 
@@ -2020,6 +2310,8 @@ def _walk_windows(paths, writer, progress, cancel):
             raise Cancelled
         if code < 0:
             why = (lib.archive_error_string(a) or b"").decode("utf-8", "replace").lower()
+            if password and "passphrase" in why:
+                raise Locked(wrong=True)
             if "crypt" in why:
                 raise ArchiveError(LOCKED)
             if "support" in why:
@@ -2033,8 +2325,10 @@ def _walk_windows(paths, writer, progress, cancel):
             yield ctypes.string_at(buffer, size)
 
     try:
-        for kind in ("rar", "rar5", "7zip", "iso9660", "cab"):
+        for kind in ("rar", "rar5", "7zip", "iso9660", "cab") if password is None else ("zip",):
             getattr(lib, "archive_read_support_format_" + kind)(a)
+        if password is not None and (not password or lib.archive_read_add_passphrase(a, password.encode())):
+            raise Locked(wrong=True)
         check(lib.archive_read_open_filenames_w(a, (ctypes.c_wchar_p * (len(paths) + 1))(*paths), MB))
         # 1 is the end. -10 (try again) and -20 (a warning, mostly about names) are no problem.
         while (code := lib.archive_read_next_header(a, ctypes.byref(entry))) != 1:
@@ -2043,7 +2337,7 @@ def _walk_windows(paths, writer, progress, cancel):
             check(0 if code == -20 else code)
             name, mtime = lib.archive_entry_pathname_w(entry) or "", lib.archive_entry_mtime(entry)
             kind = lib.archive_entry_filetype(entry)
-            if lib.archive_entry_is_encrypted(entry):
+            if password is None and lib.archive_entry_is_encrypted(entry):
                 raise ArchiveError(LOCKED)
             if kind == 0o040000:
                 writer.add_folder(name, mtime)
@@ -2118,12 +2412,14 @@ def _walk_unrar(archive, parts, writer, result, progress, cancel):
                 os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
-def _process(archive, writer, result, progress, cancel):
+def _process(archive, writer, result, progress, cancel, password=None):
     """Hand everything in the archive to `writer`. What type it is depends on what's in it."""
     reader, recovery = None, _Recovery.find(_long(archive))
+    mender = recovery                            # stays, even if _Unlocked is the one that uses it
 
     def table(f, end):
-        return _read_table(f, end) or _read_xz_table(f, end)
+        with contextlib.suppress(Damaged):
+            return _read_table(f, end) or _read_xz_table(f, end)
 
     try:
         with open(_long(archive), "rb") as f:
@@ -2154,13 +2450,30 @@ def _process(archive, writer, result, progress, cancel):
             if not unpack and start[257:262] != b"ustar" and zipfile.is_zipfile(f):
                 f.seek(0)
                 with zipfile.ZipFile(f) as z:
-                    return _walk_zip(z, writer, progress, cancel)
-            own = archive.lower().endswith(OWN_TYPE)
+                    if not any(i.flag_bits & 1 for i in z.infolist()):
+                        return _walk_zip(z, writer, progress, cancel)
+                    if password is None:
+                        raise Locked
+                    writer.expect(sum(i.file_size for i in z.infolist()))
+                return _walk_windows([_long(archive)], writer, progress, cancel, password)
+            own, end = archive.lower().endswith(OWN_TYPE), info.st_size
+            head = _Unlocked.head(start)
+            if not head and own and not unpack:  # only the beginning is damaged, and there is another one
+                f.seek(max(0, end - LOCK_SIZE))
+                head = _Unlocked.head(f.read(LOCK_SIZE))
+            if head:
+                if not recovery and end > _Unlocked.whole(head):
+                    recovery = mender = _Recovery.find(_long(archive), everywhere=True)
+                f, recovery = _Unlocked(f, head, password, recovery), None
+                start, end = b"", f.size
+                with contextlib.suppress(Damaged):
+                    start = f.read(64 * 1024)
+                unpack = next((u for magic, u in SINGLE if start.startswith(magic)), None)
             if own and not unpack and start[257:262] != b"ustar":
                 unpack = zstd.open               # only the beginning is damaged
-            rows = unpack and not recovery and table(f, info.st_size)
-            if own and unpack and not rows and not recovery:
-                recovery = _Recovery.find(_long(archive), everywhere=True)
+            rows = unpack and not recovery and table(f, end)
+            if own and unpack and not rows and not recovery and not head:
+                recovery = mender = _Recovery.find(_long(archive), everywhere=True)
             if unpack and recovery:
                 with contextlib.suppress(Damaged):       # checks the table, and repairs it if needed
                     rows = table(_Mended(recovery), recovery.length)
@@ -2182,7 +2495,7 @@ def _process(archive, writer, result, progress, cancel):
                 return writer.finish()
             with tar:
                 try:
-                    _walk_tar(tar, writer, progress, reader.total if reader else info.st_size,
+                    _walk_tar(tar, writer, progress, reader.total if reader else end,
                               (reader or f).tell, cancel, reader)
                 except (Damaged, tarfile.TarError, zstd.ZstdError, lzma.LZMAError, zlib.error, EOFError):
                     if reader or isinstance(writer, _Checker):
@@ -2199,9 +2512,9 @@ def _process(archive, writer, result, progress, cancel):
         writer.close()
         if reader:
             reader.close()
-        if recovery:
-            result.repaired = bool(recovery.fixed)
-            recovery.close()
+        if mender:
+            result.repaired = bool(mender.fixed)
+            mender.close()
 
 
 def _new_folder(parent, archive):
@@ -2223,7 +2536,7 @@ def _new_folder(parent, archive):
             path, n = f"{base} ({n})", n + 1
 
 
-def extract(archive, parent, progress=_no_progress, cancel=None, huge=False):
+def extract(archive, parent, progress=_no_progress, cancel=None, huge=False, password=None):
     """Unpack into a brand-new folder inside `parent`, so nothing is overwritten.
     Raises Huge if it gets suspiciously big, unless `huge` says that this is fine."""
     start = time.perf_counter()
@@ -2232,7 +2545,7 @@ def extract(archive, parent, progress=_no_progress, cancel=None, huge=False):
     result = Result(_new_folder(parent, archive))
     try:
         _process(archive, _Writer(_long(result.path), result, _Mark.of(archive), huge), result, progress,
-                 cancel or threading.Event())
+                 cancel or threading.Event(), password)
     except Huge:
         shutil.rmtree(_long(result.path), ignore_errors=True)       # it is ours, and useless
         raise
@@ -2247,11 +2560,11 @@ def extract(archive, parent, progress=_no_progress, cancel=None, huge=False):
     return result
 
 
-def test(archive, progress=_no_progress, cancel=None):
+def test(archive, progress=_no_progress, cancel=None, password=None):
     """Read the whole archive and verify its checksums without writing files."""
     start = time.perf_counter()
     result = Result(archive)
-    _process(archive, _Checker(result), result, progress, cancel or threading.Event())
+    _process(archive, _Checker(result), result, progress, cancel or threading.Event(), password)
     result.seconds = time.perf_counter() - start
     return result
 
@@ -2274,7 +2587,7 @@ def _defender():
     return None
 
 
-def scan(archive, progress=_no_progress, cancel=None, huge=False):
+def scan(archive, progress=_no_progress, cancel=None, huge=False, password=None):
     """Let Microsoft Defender look at everything in the archive. It is unpacked into a temporary folder for that,
     because Defender can't look into every type. Only says that nothing was found if Defender does."""
     start, cancel = time.perf_counter(), cancel or threading.Event()
@@ -2287,7 +2600,7 @@ def scan(archive, progress=_no_progress, cancel=None, huge=False):
     os.mkdir(folder)
     try:
         result = extract(archive, folder, lambda done, total, name, part=None, left=None: progress(
-            done, total, name, (done / total if part is None else part) / 2, None), cancel, huge)
+            done, total, name, (done / total if part is None else part) / 2, None), cancel, huge, password)
         process = subprocess.Popen(
             [tool, "-Scan", "-ScanType", "3", "-File", result.path, "-DisableRemediation"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -2412,25 +2725,27 @@ def serve():
     try:
         if job["action"] == "create":
             r = create(job["paths"], job["archive"], job["mode"], progress, cancel, job.get("rates"),
-                       recovery=job.get("recovery", False))
+                       recovery=job.get("recovery", False), password=job.get("password"))
         elif job["action"] == "create_each":
             r = create_each(job["paths"], job["folder"], job["ending"], job["mode"], progress, cancel,
-                            job.get("rates"), job.get("sizes"), job.get("recovery", False))
+                            job.get("rates"), job.get("sizes"), job.get("recovery", False), job.get("password"))
         elif job["action"] == "estimate":
             r = estimate(job["paths"], lambda mode, seconds, packed, saved, rates: send(
                 type="estimate", mode=mode, seconds=seconds, packed=packed, saved=saved, rates=rates), cancel)
         elif job["action"] == "extract":
-            r = extract(job["archive"], job["folder"], progress, cancel, job.get("huge", False))
+            r = extract(job["archive"], job["folder"], progress, cancel, job.get("huge", False), job.get("password"))
         elif job["action"] == "scan":
-            r = scan(job["archive"], progress, cancel, job.get("huge", False))
+            r = scan(job["archive"], progress, cancel, job.get("huge", False), job.get("password"))
         else:
-            r = test(job["archive"], progress, cancel)
+            r = test(job["archive"], progress, cancel, job.get("password"))
         send(type="done", path=clean(r.path), files=r.files, original=r.original, packed=r.packed,
              seconds=r.seconds, archives=r.archives, repaired=r.repaired,
              problems=[clean(p) for p in r.problems], warnings=[clean(w) for w in r.warnings],
              threats=[clean(t) for t in r.threats])
     except Cancelled:
         send(type="cancelled")
+    except Locked as e:
+        send(type="locked", wrong=e.wrong)
     except Huge as e:
         send(type="huge", message=str(e))
     except MemoryError:
@@ -2459,19 +2774,29 @@ def main():
     s.add_argument("archive")
     t = sub.add_parser("t", help="test an archive")
     t.add_argument("archive")
+    for command in (c, x, s, t):
+        command.add_argument("--password", action="store_true", help="ask for a password")
     a = ap.parse_args()
+    password = None
+    if a.password:
+        import getpass
+        password = getpass.getpass()
+        if a.cmd == "c" and getpass.getpass("Again: ") != password:
+            sys.exit("Error: those are not the same.")
+        if not password:
+            sys.exit("Error: the password is empty.")
     sys.stdout.reconfigure(errors="replace")     # names the console can't show
     try:
         if a.cmd == "c":
             if os.path.exists(a.archive) and not a.overwrite:
                 raise ArchiveError(f"{a.archive} already exists (use --overwrite).")
-            r = create(a.paths, a.archive, a.mode, recovery=a.recovery)
+            r = create(a.paths, a.archive, a.mode, recovery=a.recovery, password=password)
         elif a.cmd == "x":
-            r = extract(a.archive, a.dest, huge=a.huge)
+            r = extract(a.archive, a.dest, huge=a.huge, password=password)
         elif a.cmd == "s":
-            r = scan(a.archive)
+            r = scan(a.archive, password=password)
         else:
-            r = test(a.archive)
+            r = test(a.archive, password=password)
     except (ArchiveError, OSError) as e:
         sys.exit(f"Error: {e}")
     print(f"{r.files} files, {size_text(r.original)} original, {size_text(r.packed)} packed, "

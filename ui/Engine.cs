@@ -16,6 +16,8 @@ record JobEstimate(string Mode, double Seconds, long Packed, double Saved, JsonE
 class EngineException(string message) : Exception(message);
 /// The archive unpacks to so much that the user should decide.
 class HugeException(string message) : EngineException(message);
+/// The archive needs a password, or got a wrong one.
+class LockedException(bool wrong) : EngineException("The archive needs a password.") { public bool Wrong => wrong; }
 
 /// Runs fastzip.py as a hidden child process. The protocol is described in its serve().
 static class Engine
@@ -30,11 +32,16 @@ static class Engine
             catch (HugeException e) when (!request.ContainsKey("huge"))
             {
                 var text = e.Message + "\n\nOnly go on if you trust where it came from. Unpack it anyway?";
-                var answer = owner.IsVisible
-                    ? MessageBox.Show(owner, text, "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
-                    : MessageBox.Show(text, "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
-                if (answer != MessageBoxResult.Yes) throw new EngineException("You chose not to unpack it, so nothing was saved.");
+                owner.Show();                               // a question needs a window to belong to
+                if (MessageBox.Show(owner, text, "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                    != MessageBoxResult.Yes) throw new EngineException("You chose not to unpack it, so nothing was saved.");
                 request["huge"] = true;
+            }
+            catch (LockedException e)
+            {
+                owner.Show();
+                request["password"] = PasswordWindow.Unlock(owner, Path.GetFileName((string)request["archive"]!), e.Wrong)
+                    ?? throw new OperationCanceledException();
             }
         }
     }
@@ -67,6 +74,7 @@ static class Engine
             var errors = process.StandardError.ReadToEndAsync(CancellationToken.None);
             JobResult? result = null;
             string? failure = null, huge = null;
+            bool? locked = null;                            // true if the password was wrong
             var cancelled = false;
             try
             {
@@ -102,6 +110,7 @@ static class Engine
                                 List("problems"), List("warnings"), List("threats"));
                             break;
                         case "cancelled": cancelled = true; break;
+                        case "locked": locked = m.GetProperty("wrong").GetBoolean(); break;
                         case "huge": huge = Text("message"); break;
                         case "error": failure = Text("message"); break;
                     }
@@ -110,6 +119,7 @@ static class Engine
             }
             if (result != null) return result;
             if (cancelled) throw new OperationCanceledException();
+            if (locked is { } wrong) throw new LockedException(wrong);
             if (huge != null) throw new HugeException(huge);
             var detail = await errors;
             throw new EngineException(failure ?? (detail.Contains("ModuleNotFoundError")

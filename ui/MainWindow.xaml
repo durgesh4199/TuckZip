@@ -182,7 +182,9 @@
 
         <TextBlock Grid.Row="2" Text="Compression Level" FontSize="17" FontWeight="SemiBold" Margin="0,18,0,10"/>
         <StackPanel x:Name="SeparateArea" Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,10">
-          <CheckBox x:Name="Recovery" Style="{StaticResource Check}" Content="Recovery data"
+          <CheckBox x:Name="Lock" Style="{StaticResource Check}" Content="Password" Click="OnLock"
+                    ToolTip="Locks the archive, so only people with the password can open it"/>
+          <CheckBox x:Name="Recovery" Style="{StaticResource Check}" Content="Recovery data" Margin="20,0,0,0"
                     ToolTip="Makes the archive about 5% bigger. FastZip can then repair it if a small part gets damaged later"/>
           <CheckBox x:Name="Zip" Style="{StaticResource Check}" Content="Save as ZIP" Click="OnSeparate" Margin="20,0,0,0" Visibility="Collapsed"
                     ToolTip="ZIP files open on any PC. They are bigger than .fzip files"/>
