@@ -3,19 +3,42 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Windows;
 
 namespace FastZip;
 
 /// Part (0 to 1) is how far the work is, and Left the seconds it still takes, if that is known.
 record JobProgress(long Done, long Total, string Name, double Part, double? Left);
-record JobResult(string Path, int Files, long Original, long Packed, double Seconds, int Archives, bool Repaired, string[] Problems);
+record JobResult(string Path, int Files, long Original, long Packed, double Seconds, int Archives, bool Repaired, string[] Problems,
+    string[] Warnings, string[] Threats);
 /// Rates go back to the engine when it compresses the same files, so it knows what to expect.
 record JobEstimate(string Mode, double Seconds, long Packed, double Saved, JsonElement Rates);
 class EngineException(string message) : Exception(message);
+/// The archive unpacks to so much that the user should decide.
+class HugeException(string message) : EngineException(message);
 
 /// Runs fastzip.py as a hidden child process. The protocol is described in its serve().
 static class Engine
 {
+    /// Like Run, for jobs that may need an answer from the user before they can go on.
+    public static async Task<JobResult> RunAsking(Window owner, Dictionary<string, object?> request, Action<JobProgress> progress,
+        CancellationToken cancel)
+    {
+        while (true)
+        {
+            try { return await Run(request, progress, cancel); }
+            catch (HugeException e) when (!request.ContainsKey("huge"))
+            {
+                var text = e.Message + "\n\nOnly go on if you trust where it came from. Unpack it anyway?";
+                var answer = owner.IsVisible
+                    ? MessageBox.Show(owner, text, "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                    : MessageBox.Show(text, "FastZip", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                if (answer != MessageBoxResult.Yes) throw new EngineException("You chose not to unpack it, so nothing was saved.");
+                request["huge"] = true;
+            }
+        }
+    }
+
     public static async Task<JobResult> Run(object request, Action<JobProgress> progress, CancellationToken cancel,
         Action<JobEstimate>? estimate = null)
     {
@@ -43,7 +66,7 @@ static class Engine
         {
             var errors = process.StandardError.ReadToEndAsync(CancellationToken.None);
             JobResult? result = null;
-            string? failure = null;
+            string? failure = null, huge = null;
             var cancelled = false;
             try
             {
@@ -73,11 +96,13 @@ static class Engine
                             estimate?.Invoke(new(Text("mode"), m.GetProperty("seconds").GetDouble(), Number("packed"), m.GetProperty("saved").GetDouble(), m.GetProperty("rates").Clone()));
                             break;
                         case "done":
+                            string[] List(string key) => [.. m.GetProperty(key).EnumerateArray().Select(p => p.GetString()!)];
                             result = new(Text("path"), (int)Number("files"), Number("original"), Number("packed"),
                                 m.GetProperty("seconds").GetDouble(), (int)Number("archives"), m.GetProperty("repaired").GetBoolean(),
-                                [.. m.GetProperty("problems").EnumerateArray().Select(p => p.GetString()!)]);
+                                List("problems"), List("warnings"), List("threats"));
                             break;
                         case "cancelled": cancelled = true; break;
+                        case "huge": huge = Text("message"); break;
                         case "error": failure = Text("message"); break;
                     }
                 }
@@ -85,6 +110,7 @@ static class Engine
             }
             if (result != null) return result;
             if (cancelled) throw new OperationCanceledException();
+            if (huge != null) throw new HugeException(huge);
             var detail = await errors;
             throw new EngineException(failure ?? (detail.Contains("ModuleNotFoundError")
                 ? "FastZip needs Python 3.14 or newer."

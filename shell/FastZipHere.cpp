@@ -2,8 +2,8 @@
 //     FastZipHere.exe <archive>
 //     FastZipHere.exe --show <folder>      only highlight it (FastZip.exe uses this after a big archive)
 // It unpacks ordinary files and folders with the archive reader that is part of Windows (libarchive), into a
-// new folder next to the archive. At anything else (a big or damaged archive, a password, links, odd names) it
-// deletes what it made and lets FastZip.exe do it, which can show progress and explain problems.
+// new folder next to the archive. At anything else (a big or damaged archive, a password, links, odd names, files
+// that the user should be warned about) it deletes what it made and lets FastZip.exe do it, which can show progress and explain problems.
 #define UNICODE
 #define NOMINMAX
 #include <windows.h>
@@ -80,6 +80,49 @@ static bool Split(const wchar_t* name, std::vector<wstring>& parts)
     }
 }
 
+// Names that _suspicious() in fastzip.py may warn about. FastZip.exe can show that.
+static bool Suspicious(const wstring& name, bool downloaded)
+{
+    if (name.find_first_of(L"\u202d\u202e") != wstring::npos) return true;
+    auto dot = name.find_last_of(L'.');
+    if (dot == wstring::npos) return false;
+    auto in = [](const wchar_t* list, const wstring& type) { return StrStrIW(list, (L" " + type + L" ").c_str()) != nullptr; };
+    auto type = name.substr(dot + 1), stem = name.substr(0, dot);
+    if (!in(L" exe scr pif com bat cmd vbs vbe js jse wsf wsh hta lnk ps1 msi cpl jar ", type)) return false;
+    if (downloaded && in(L" scr pif vbs vbe jse wsf wsh hta lnk ", type)) return true;
+    if (stem.find(L"     ") != wstring::npos) return true;
+    while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+    dot = stem.find_last_of(L'.');
+    return dot != wstring::npos && in(L" pdf doc docx xls xlsx ppt pptx txt rtf csv htm html jpg jpeg png gif bmp webp heic mp3 wav "
+                                      L"mp4 avi mkv mov zip rar 7z ", stem.substr(dot + 1));
+}
+
+// Windows' note that the archive came from the internet, for the files in it. Empty if it has none.
+static std::string MarkOf(const wstring& archive)
+{
+    auto file = CreateFileW((Long(archive) + L":Zone.Identifier").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return "";
+    char text[4097] = {};
+    DWORD n = 0;
+    ReadFile(file, text, 4096, &n, nullptr);
+    CloseHandle(file);
+    auto zone = StrStrIA(text, "ZoneId=");
+    if (!zone || (zone[7] != '3' && zone[7] != '4')) return "";
+    return std::string("[ZoneTransfer]\r\nZoneId=") + zone[7] + "\r\n";
+}
+
+static bool PutMark(const wstring& path, const std::string& mark)
+{
+    auto file = CreateFileW((path + L":Zone.Identifier").c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_INVALID_NAME;      // this drive can't keep it
+    DWORD n = 0;
+    auto ok = WriteFile(file, mark.data(), (DWORD)mark.size(), &n, nullptr) && n == mark.size();
+    CloseHandle(file);
+    return ok;
+}
+
 static void SetTime(HANDLE handle, long long seconds)
 {
     auto ticks = (ULONGLONG)(seconds + 11644473600LL) * 10000000ULL;
@@ -131,6 +174,8 @@ static bool Unpack(Library& lib, const wstring& archive, const wstring& root)
     std::vector<std::pair<wstring, long long>> dates;
     std::vector<char> buffer(1 << 20);
     auto start = GetTickCount64();
+    auto mark = MarkOf(archive);
+    long long everything = 0;
     void* entry;
     int code;
     while ((code = lib.next(a, &entry)) == 0)
@@ -149,6 +194,7 @@ static bool Unpack(Library& lib, const wstring& archive, const wstring& root)
         }
         auto date = lib.timeKnown(entry) ? lib.mtime(entry) : 0;
         if (!isFile) { dates.push_back({ path, date }); continue; }
+        if (Suspicious(parts.back(), !mark.empty())) return false;
 
         auto file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return false;
@@ -160,9 +206,10 @@ static bool Unpack(Library& lib, const wstring& archive, const wstring& root)
         {
             DWORD written;
             ok = n > 0 && WriteFile(file, buffer.data(), (DWORD)n, &written, nullptr) && written == (DWORD)n
-                && GetTickCount64() - start < kPatience;
+                && GetTickCount64() - start < kPatience && (everything += n) < 1LL << 30;    // FastZip.exe may ask first
             total += n;
         }
+        if (ok && !mark.empty()) ok = PutMark(path, mark);
         if (ok) SetTime(file, date);
         CloseHandle(file);
         if (!ok || (lib.sizeKnown(entry) && total != lib.size(entry)) || GetTickCount64() - start >= kPatience) return false;

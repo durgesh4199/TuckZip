@@ -51,6 +51,8 @@ STARTING = 0.15                # seconds until the engine runs
 SMALL_FILE = 1 * MB            # bigger files are read and written in pieces
 IO_THREADS = 8
 MAX_FRAME = 1024 * MB          # refuse to trust a seek table with bigger frames
+HUGE = 1024 * MB               # ask before unpacking more than this from an archive ...
+GROWTH = 250                   # ... that is this many times smaller
 SKIP_MAGIC = 0x184D2A5E
 SEEK_MAGIC = 0x8F92EAB1
 OWN_TYPE = ".fzip"
@@ -111,6 +113,14 @@ class Damaged(ArchiveError):
     pass
 
 
+class Huge(ArchiveError):
+    """The archive unpacks to far more than its size suggests, which is a known way to fill a disk."""
+
+    def __init__(self, packed, size):
+        super().__init__(f"This archive is only {size_text(packed)}, but unpacks to {size_text(size)} or more. "
+                         "That can be a trick to fill up your drive.")
+
+
 class _Lost(OSError):
     """One file in an archive is damaged. The others may be fine."""
 
@@ -128,6 +138,8 @@ class Result:
     problems: list = field(default_factory=list)
     archives: int = 1
     repaired: bool = False     # the archive is damaged, but its recovery data made up for that
+    warnings: list = field(default_factory=list)       # files that may not be what they seem
+    threats: list = field(default_factory=list)        # what the virus scan found
 
 
 def _no_progress(done, total, name, part=None, left=None):
@@ -1553,7 +1565,57 @@ else:
         os.utime(fd, (mtime, mtime))
 
 
-def _save(name, path, size, mtime, pieces):
+class _Mark:
+    """Windows' note that a file came from the internet. It asks before opening such files, and Office opens them
+    in a protected view. An archive passes it on to everything that is unpacked from it."""
+
+    def __init__(self, zone):
+        self.text, self.failed = b"[ZoneTransfer]\r\nZoneId=%d\r\n" % zone, False
+
+    @classmethod
+    def of(cls, path):
+        try:
+            with open(_long(path) + ":Zone.Identifier", "rb") as f:
+                zone = re.search(rb"ZoneId\s*=\s*([34])", f.read(4096))
+        except OSError:
+            return None                          # not marked, or not on a drive that can do this
+        return cls(int(zone[1])) if zone else None
+
+    def put(self, path):
+        try:
+            fd = os.open(path + ":Zone.Identifier", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | BINARY)
+            try:
+                os.write(fd, self.text)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            if e.errno != 22:                    # that is a drive which can't keep it, such as most USB sticks
+                self.failed = True
+
+
+RUNS = _words("exe scr pif com bat cmd vbs vbe js jse wsf wsh hta lnk ps1 msi cpl jar")
+TRICKS = _words("scr pif vbs vbe jse wsf wsh hta lnk")          # hardly ever sent for a good reason
+PAPERS = _words("pdf doc docx xls xlsx ppt pptx")
+LOOKS = PAPERS | _words("txt rtf csv htm html jpg jpeg png gif bmp webp heic mp3 wav mp4 avi mkv mov zip rar 7z")
+BACKWARDS = re.compile("[\u202d\u202e]")         # they change the direction in which a name is shown
+
+
+def _suspicious(leaf, downloaded):
+    """Why someone should think twice before opening a file with this name, or None."""
+    if not leaf.isascii() and BACKWARDS.search(leaf):
+        return "its name has hidden characters that disguise what type it is"
+    stem, ext = os.path.splitext(leaf.lower())
+    if ext not in RUNS:
+        return None
+    before = os.path.splitext(stem.rstrip())[1]
+    if before in (PAPERS if ext == ".js" else LOOKS) or "     " in stem:      # index.html.js is quite normal
+        return f"a program or script ({ext}) made to look like another type of file"
+    if downloaded and ext in TRICKS:
+        return f"this type ({ext}) can run commands, and is often used for viruses"
+    return None
+
+
+def _save(name, path, size, mtime, pieces, mark=None):
     """Create one file. Returns (name, size, error or None)."""
     written, complete = 0, False
     try:
@@ -1567,6 +1629,8 @@ def _save(name, path, size, mtime, pieces):
                     view = view[n:]
             if size is not None:
                 _check_size(written, size)
+            if mark:
+                mark.put(path)                   # before the date, which this changes
             _set_date(fd, mtime)
             complete = True
         finally:
@@ -1582,8 +1646,8 @@ def _save(name, path, size, mtime, pieces):
 class _Writer:
     """Creates files. Small ones are handed to other threads in batches."""
 
-    def __init__(self, root, result):
-        self.root, self.result = root, result
+    def __init__(self, root, result, mark=None, huge=False):
+        self.root, self.result, self.mark, self.huge, self.promised = root, result, mark, huge, 0
         self.pool = ThreadPoolExecutor(IO_THREADS)
         self.batch, self.batch_size, self.pending = [], 0, deque()
         self.folders, self.times = {"": root}, []
@@ -1597,7 +1661,25 @@ class _Writer:
 
     def expect(self, size):
         """`size` is what everything together takes at least."""
+        self._check_growth(size)
         _check_space(self.root, size)
+
+    def _check_growth(self, size):
+        if not self.huge and size > HUGE and size > GROWTH * self.result.packed:
+            raise Huge(self.result.packed, size)
+
+    def _grow(self, size):
+        self.promised += size
+        self._check_growth(self.promised)
+
+    def _counted(self, pieces):
+        for piece in pieces:
+            self._grow(len(piece))
+            yield piece
+
+    def look_at(self, name, leaf):
+        if why := _suspicious(leaf, self.mark is not None):
+            self.result.warnings.append(f"{BACKWARDS.sub(chr(0xFFFD), name)}: {why}")
 
     def folder(self, name):
         """The path for a folder, which is created. None if the name isn't safe."""
@@ -1628,14 +1710,19 @@ class _Writer:
         if folder is None:
             return self.problem(name, "unsafe name skipped")
         path = os.path.join(folder, leaf)
+        self.look_at(name, leaf)
+        if size is None:
+            pieces = self._counted(pieces)
+        else:
+            self._grow(size)
         if not later:
             if size is None or size > SMALL_FILE:
                 if size and size > 64 * MB:      # for the types that don't say what everything takes
                     _check_space(self.root, size)
-                return self._done(*_save(name, path, size, mtime, pieces))
+                return self._done(*_save(name, path, size, mtime, pieces, self.mark))
             pieces = list(pieces)
             _check_size(sum(map(len, pieces)), size)
-        self.batch.append((name, path, size, mtime, pieces))
+        self.batch.append((name, path, size, mtime, pieces, self.mark))
         self.batch_size += size
         if len(self.batch) >= 32 or self.batch_size >= 4 * MB:
             self._flush()
@@ -1683,6 +1770,8 @@ class _Writer:
                 os.utime(path, (mtime, mtime))
             except (OSError, OverflowError, ValueError):
                 pass
+        if self.mark and self.mark.failed:
+            self.result.warnings.append("Some files: Windows' warning for files from the internet couldn't be added")
 
     def close(self):
         self.pool.shutdown(wait=True, cancel_futures=True)
@@ -1984,6 +2073,7 @@ def _walk_unrar(archive, parts, writer, result, progress, cancel):
     writing, total = isinstance(writer, _Writer), sum(map(os.path.getsize, parts))
     result.files = result.original = 0
     result.problems.clear()
+    result.warnings.clear()
     if writing:                                  # start over in the folder we just made
         writer._finish_files()
         shutil.rmtree(writer.root)
@@ -2019,6 +2109,13 @@ def _walk_unrar(archive, parts, writer, result, progress, cancel):
     if code == 1:
         result.problems.append("WinRAR's unpacker gave a warning, so check that everything is there")
     result.files, result.original = len(found), sum(map(os.path.getsize, found))      # 0 if only testing
+    for path in found:
+        writer.look_at(os.path.relpath(path, writer.root), os.path.basename(path))
+        if writer.mark:
+            info = os.stat(path)
+            writer.mark.put(path)
+            with contextlib.suppress(OSError):
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
 def _process(archive, writer, result, progress, cancel):
@@ -2042,6 +2139,10 @@ def _process(archive, writer, result, progress, cancel):
                                    "Double-click it, and Windows opens it as a drive.")
             if any(start[at:at + len(magic)] == magic for at, magic in VIA_WINDOWS):
                 parts = _volumes(archive)
+                if len(parts) > 1:
+                    result.packed = sum(map(os.path.getsize, parts))
+                    if isinstance(writer, _Writer):
+                        writer.mark = next(filter(None, map(_Mark.of, parts)), None)
                 try:
                     return _walk_windows(parts, writer, progress, cancel)
                 except Unsupported:
@@ -2122,15 +2223,19 @@ def _new_folder(parent, archive):
             path, n = f"{base} ({n})", n + 1
 
 
-def extract(archive, parent, progress=_no_progress, cancel=None):
-    """Unpack into a brand-new folder inside `parent`, so nothing is overwritten."""
+def extract(archive, parent, progress=_no_progress, cancel=None, huge=False):
+    """Unpack into a brand-new folder inside `parent`, so nothing is overwritten.
+    Raises Huge if it gets suspiciously big, unless `huge` says that this is fine."""
     start = time.perf_counter()
     if not os.path.isfile(_long(archive)):
         raise ArchiveError(f"Not found: {archive}")
     result = Result(_new_folder(parent, archive))
     try:
-        _process(archive, _Writer(_long(result.path), result), result, progress,
+        _process(archive, _Writer(_long(result.path), result, _Mark.of(archive), huge), result, progress,
                  cancel or threading.Event())
+    except Huge:
+        shutil.rmtree(_long(result.path), ignore_errors=True)       # it is ours, and useless
+        raise
     except BaseException:
         for folder, _, _ in os.walk(_long(result.path), topdown=False):
             try:
@@ -2148,6 +2253,86 @@ def test(archive, progress=_no_progress, cancel=None):
     result = Result(archive)
     _process(archive, _Checker(result), result, progress, cancel or threading.Event())
     result.seconds = time.perf_counter() - start
+    return result
+
+
+# --------------------------------------------------------------- virus scan
+
+def _defender():
+    """The command line tool of Microsoft Defender, the newest one if there are several."""
+    platform = os.path.join(os.environ.get("ProgramData", ""), "Microsoft", "Windows Defender", "Platform")
+    try:
+        versions = [name for name in os.listdir(platform) if name[:1].isdigit()]
+    except OSError:
+        versions = []
+    versions.sort(key=lambda name: [int(n) for n in re.findall(r"\d+", name)], reverse=True)
+    for folder in (*(os.path.join(platform, name) for name in versions),
+                   os.path.join(os.environ.get("ProgramFiles", ""), "Windows Defender")):
+        tool = os.path.join(folder, "MpCmdRun.exe")
+        if os.path.exists(tool):
+            return tool
+    return None
+
+
+def scan(archive, progress=_no_progress, cancel=None, huge=False):
+    """Let Microsoft Defender look at everything in the archive. It is unpacked into a temporary folder for that,
+    because Defender can't look into every type. Only says that nothing was found if Defender does."""
+    start, cancel = time.perf_counter(), cancel or threading.Event()
+    failed = ("The virus scan didn't work. Microsoft Defender may be turned off, or another antivirus is used. "
+              "That one normally checks files by itself when you extract or open them.")
+    tool = _defender()
+    if not tool:
+        raise ArchiveError(failed)
+    folder = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "FastZip-scan-" + os.urandom(8).hex())
+    os.mkdir(folder)
+    try:
+        result = extract(archive, folder, lambda done, total, name, part=None, left=None: progress(
+            done, total, name, (done / total if part is None else part) / 2, None), cancel, huge)
+        process = subprocess.Popen(
+            [tool, "-Scan", "-ScanType", "3", "-File", result.path, "-DisableRemediation"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        said = []
+        reader = threading.Thread(target=lambda: said.append(process.stdout.read()), daemon=True)
+        reader.start()
+        began, expected = time.monotonic(), 10 + result.original / (100 * MB)
+        try:
+            while process.poll() is None:
+                if cancel.is_set():
+                    raise Cancelled
+                passed = time.monotonic() - began                   # it doesn't tell how far it is
+                progress(result.original, result.original or 1, "with Microsoft Defender",
+                         1 - 0.5 * math.exp(-passed / expected), None)
+                time.sleep(0.1)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            reader.join(5)
+            process.stdout.close()
+        text = b"".join(said).replace(b"\0", b"").decode("utf-8", "replace")
+        threat = None
+        for line in text.splitlines():
+            key, _, value = (part.strip() for part in line.partition(":"))
+            if key == "Threat":
+                threat = value
+                result.threats.append(threat)
+            elif key in ("file", "containerfile") and threat:
+                found = f"{value.replace(result.path, '').lstrip(chr(92))}: {threat}"
+                if result.threats[-1] == threat:
+                    result.threats[-1] = found
+                elif found not in result.threats:
+                    result.threats.append(found)
+        if not result.threats and (process.returncode or "found no threats" not in text):
+            raise ArchiveError(failed)
+        # An antivirus that is watching may have taken files away before the scan got to them.
+        gone = result.files - sum(len(names) for _, _, names in os.walk(_long(result.path)))
+        if gone > 0:
+            result.threats.append(f"{gone:,} {'file was' if gone == 1 else 'files were'} removed by your antivirus "
+                                  "before the scan")
+    finally:
+        shutil.rmtree(_long(folder), ignore_errors=True)
+    result.path, result.seconds = archive, time.perf_counter() - start
     return result
 
 
@@ -2221,7 +2406,7 @@ def serve():
             last = now
             part = done / total if part is None else part
             send(type="progress", done=done, total=total, name=clean(name), part=part,
-                 left=countdown.update(part, left))
+                 left=None if job["action"] == "scan" else countdown.update(part, left))
 
     threading.Thread(target=watch, daemon=True).start()
     try:
@@ -2235,14 +2420,19 @@ def serve():
             r = estimate(job["paths"], lambda mode, seconds, packed, saved, rates: send(
                 type="estimate", mode=mode, seconds=seconds, packed=packed, saved=saved, rates=rates), cancel)
         elif job["action"] == "extract":
-            r = extract(job["archive"], job["folder"], progress, cancel)
+            r = extract(job["archive"], job["folder"], progress, cancel, job.get("huge", False))
+        elif job["action"] == "scan":
+            r = scan(job["archive"], progress, cancel, job.get("huge", False))
         else:
             r = test(job["archive"], progress, cancel)
         send(type="done", path=clean(r.path), files=r.files, original=r.original, packed=r.packed,
              seconds=r.seconds, archives=r.archives, repaired=r.repaired,
-             problems=[clean(p) for p in r.problems])
+             problems=[clean(p) for p in r.problems], warnings=[clean(w) for w in r.warnings],
+             threats=[clean(t) for t in r.threats])
     except Cancelled:
         send(type="cancelled")
+    except Huge as e:
+        send(type="huge", message=str(e))
     except MemoryError:
         send(type="error", message="There isn't enough free memory. Close some programs or use Instant.")
     except Exception as e:
@@ -2264,6 +2454,9 @@ def main():
     x = sub.add_parser("x", help="extract into a new folder")
     x.add_argument("archive")
     x.add_argument("-d", "--dest", default=".")
+    x.add_argument("--huge", action="store_true", help="allow a small archive to become extremely big")
+    s = sub.add_parser("s", help="scan an archive for viruses with Microsoft Defender")
+    s.add_argument("archive")
     t = sub.add_parser("t", help="test an archive")
     t.add_argument("archive")
     a = ap.parse_args()
@@ -2274,7 +2467,9 @@ def main():
                 raise ArchiveError(f"{a.archive} already exists (use --overwrite).")
             r = create(a.paths, a.archive, a.mode, recovery=a.recovery)
         elif a.cmd == "x":
-            r = extract(a.archive, a.dest)
+            r = extract(a.archive, a.dest, huge=a.huge)
+        elif a.cmd == "s":
+            r = scan(a.archive)
         else:
             r = test(a.archive)
     except (ArchiveError, OSError) as e:
@@ -2283,9 +2478,12 @@ def main():
           f"{r.seconds:.2f}s -> {r.path}")
     if r.repaired:
         print("  The archive is damaged, but could be repaired. Make a new one.")
-    for p in r.problems:
-        print("  problem:", p)
-    sys.exit(1 if r.problems else 0)
+    for kind in ("problems", "warnings", "threats"):
+        for text in getattr(r, kind):
+            print(f"  {kind[:-1]}:", text)
+    if a.cmd == "s" and not r.threats:
+        print("  No threats found.")
+    sys.exit(1 if r.problems or r.threats else 0)
 
 
 if __name__ == "__main__":

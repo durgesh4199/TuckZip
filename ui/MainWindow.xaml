@@ -249,17 +249,26 @@
           </DockPanel>
         </Border>
         <Grid Grid.Row="3" Margin="0,18,0,0">
-          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <Button x:Name="ExtractButton" Style="{StaticResource Primary}" IsEnabled="False" AutomationProperties.Name="Extract" Click="OnExtract">
             <StackPanel Orientation="Horizontal">
               <TextBlock Style="{StaticResource Icon}" FontSize="20" Text="&#xE838;"/>
               <TextBlock Text="Extract" Margin="10,0,0,1"/>
             </StackPanel>
           </Button>
-          <Button x:Name="TestButton" Grid.Column="1" Style="{StaticResource Ghost}" Height="50" Margin="12,0,0,0" IsEnabled="False"
-                  AutomationProperties.Name="Check for damage" Click="OnTest">
+          <Button x:Name="ScanButton" Grid.Column="1" Style="{StaticResource Ghost}" Height="50" Margin="12,0,0,0" IsEnabled="False"
+                  AutomationProperties.Name="Scan for viruses" Click="OnScan"
+                  ToolTip="Microsoft Defender checks everything inside, before you extract it">
             <StackPanel Orientation="Horizontal">
               <TextBlock Style="{StaticResource Icon}" Text="&#xEA18;"/>
+              <TextBlock Text="Scan for Viruses" Margin="10,0,0,0" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Button x:Name="TestButton" Grid.Column="2" Style="{StaticResource Ghost}" Height="50" Margin="12,0,0,0" IsEnabled="False"
+                  AutomationProperties.Name="Check for damage" Click="OnTest"
+                  ToolTip="Reads the whole archive to see if every file is still fine">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Style="{StaticResource Icon}" Text="&#xE9D9;"/>
               <TextBlock Text="Check for Damage" Margin="10,0,0,0" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
@@ -308,7 +317,12 @@
           <TextBlock x:Name="Detail" Foreground="{StaticResource Muted}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                      MaxHeight="40" Margin="0,6,0,0" Text="Add files or a folder to begin."/>
           <ListBox x:Name="Problems" Visibility="Collapsed" MaxHeight="96" Margin="0,8,0,0" Background="#14000000" BorderThickness="0"
-                   Foreground="{StaticResource Muted}" FontSize="13" AutomationProperties.Name="Problems"/>
+                   Foreground="{StaticResource Muted}" FontSize="13" AutomationProperties.Name="Problems"
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListBox.ItemTemplate>
+              <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
         </StackPanel>
         <Button x:Name="CancelButton" Grid.Column="1" Style="{StaticResource Danger}" Width="136" Margin="20,0,0,0" VerticalAlignment="Top"
                 Visibility="Collapsed" Content="Cancel" Click="OnCancel"/>

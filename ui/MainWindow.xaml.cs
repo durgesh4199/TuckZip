@@ -195,9 +195,17 @@ public partial class MainWindow : Window
         ArchiveIcon.Text = "\uF012";
         ArchiveName.Text = Path.GetFileName(path);
         ArchiveName.ToolTip = path;
-        ArchiveInfo.Text = Format.Size(new FileInfo(path).Length);
+        ArchiveInfo.Text = Format.Size(new FileInfo(path).Length)
+            + (FromInternet(path) ? "  •  From the internet. If you don't know the sender, scan it first." : "");
         ShowIdle();
         Refresh();
+    }
+
+    /// Whether Windows noted that this file was downloaded.
+    static bool FromInternet(string path)
+    {
+        try { return File.ReadAllText(path + ":Zone.Identifier") is var text && (text.Contains("ZoneId=3") || text.Contains("ZoneId=4")); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return false; }
     }
 
     // ---------------------------------------------------------- buttons and drops
@@ -290,7 +298,7 @@ public partial class MainWindow : Window
         Zip.Visibility = Each ? Visibility.Visible : Visibility.Collapsed;
         SeparateArea.IsEnabled = idle;
         CompressText.Text = Each ? $"Compress into {items.Count:N0} archives" : "Compress";
-        ExtractButton.IsEnabled = TestButton.IsEnabled = idle && archive != null;
+        ExtractButton.IsEnabled = ScanButton.IsEnabled = TestButton.IsEnabled = idle && archive != null;
         var target = folder ?? Path.GetDirectoryName(archive);
         FolderText.Text = target ?? "Same folder as the archive";
         FolderText.ToolTip = target;
@@ -373,13 +381,19 @@ public partial class MainWindow : Window
     async void OnExtract(object sender, RoutedEventArgs e)
     {
         var target = folder ?? Path.GetDirectoryName(archive!)!;
-        await Run("Extracting", new { action = "extract", archive, folder = target }, r =>
+        await Run("Extracting", new Dictionary<string, object?> { ["action"] = "extract", ["archive"] = archive, ["folder"] = target }, r =>
         {
             output = r.Path;
             return ($"Extracted {r.Files:N0} {(r.Files == 1 ? "file" : "files")}  •  {Format.Size(r.Original)}{(r.Repaired ? "  •  damage repaired" : "")}",
                 $"{(r.Repaired ? "The archive is damaged, so make a new one from these files." : $"Took {Seconds(r.Seconds)}.")} Saved in {r.Path}");
         });
     }
+
+    async void OnScan(object sender, RoutedEventArgs e) =>
+        await Run("Scanning", new Dictionary<string, object?> { ["action"] = "scan", ["archive"] = archive }, r =>
+            r.Threats.Length > 0 ? ("Microsoft Defender found a problem", "Don't extract this archive. If you don't trust where it came from, delete it.")
+            : r.Problems.Length > 0 ? ("No threats found in what could be checked", "Some of it couldn't be checked, so be careful.")
+            : ("No threats found", $"Microsoft Defender checked {r.Files:N0} {(r.Files == 1 ? "file" : "files")}. No scan can find everything, so only open files you trust."));
 
     async void OnTest(object sender, RoutedEventArgs e) =>
         await Run("Checking", new { action = "test", archive }, r => (r.Repaired ? "Damaged, but it can be repaired" : "No damage found",
@@ -452,19 +466,21 @@ public partial class MainWindow : Window
         Refresh();
         try
         {
-            var result = await Engine.Run(request, OnProgress, job.Token);
+            var result = request is Dictionary<string, object?> asking
+                ? await Engine.RunAsking(this, asking, OnProgress, job.Token) : await Engine.Run(request, OnProgress, job.Token);
             var (headline, detail) = describe(result);
-            ShowEnd(true, headline, detail, result.Problems);
+            ShowEnd(result.Threats.Length == 0, headline, detail, result);
         }
         catch (OperationCanceledException)
         {
             ShowIdle();
             Headline.Text = "Cancelled";
-            Detail.Text = what == "Extracting" ? "Files that were already extracted have been kept." : Each ? "Archives that were already finished have been kept." : "Nothing was saved.";
+            Detail.Text = what == "Extracting" ? "Files that were already extracted have been kept."
+                : what != "Compressing" ? "The archive wasn't changed." : Each ? "Archives that were already finished have been kept." : "Nothing was saved.";
         }
         catch (EngineException e) { ShowEnd(false, what switch
         {
-            "Compressing" => "Couldn't compress", "Extracting" => "Couldn't extract", _ => "This archive has a problem",
+            "Compressing" => "Couldn't compress", "Extracting" => "Couldn't extract", "Scanning" => "Couldn't scan for viruses", _ => "This archive has a problem",
         }, e.Message); }
         finally
         {
@@ -534,10 +550,11 @@ public partial class MainWindow : Window
         if (CompressTab.IsChecked == true) ShowSpace();
     }
 
-    void ShowEnd(bool ok, string headline, string detail, string[]? problems = null)
+    void ShowEnd(bool ok, string headline, string detail, JobResult? result = null)
     {
         Set(icon: true, show: ok && output != null);
-        var warn = problems is { Length: > 0 };
+        string[] threats = result?.Threats ?? [], warnings = result?.Warnings ?? [], problems = result?.Problems ?? [];
+        var warn = warnings.Length + problems.Length > 0;
         StatusIcon.Text = !ok ? "\uEA39" : warn ? "\uE7BA" : "\uE930";
         StatusIcon.Foreground = new SolidColorBrush(!ok ? Color.FromRgb(0xFF, 0x8A, 0x8F)
             : warn ? Color.FromRgb(0xFF, 0xC8, 0x5C) : Color.FromRgb(0x56, 0xD9, 0x8A));
@@ -545,9 +562,12 @@ public partial class MainWindow : Window
         Headline.FontWeight = FontWeights.SemiBold;
         Detail.Text = detail;
         Detail.ToolTip = detail;
-        if (!warn) return;
-        Detail.Text += $"\n{problems!.Length:N0} {(problems.Length == 1 ? "item was" : "items were")} skipped or incomplete:";
-        Problems.ItemsSource = problems;
+        if (!warn && threats.Length == 0) return;
+        var notes = new List<string>();
+        if (warnings.Length > 0) notes.Add($"Be careful with {warnings.Length:N0} {(warnings.Length == 1 ? "file" : "files")}");
+        if (problems.Length > 0) notes.Add($"{problems.Length:N0} {(problems.Length == 1 ? "item was" : "items were")} skipped or incomplete");
+        if (threats.Length == 0) Detail.Text += $"\n{string.Join("  •  ", notes)}:";
+        Problems.ItemsSource = new[] { threats, warnings, problems }.SelectMany(list => list).ToArray();
         Problems.Visibility = Visibility.Visible;
     }
 

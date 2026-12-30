@@ -257,6 +257,46 @@ class FastZipTests(unittest.TestCase):
                 self.assertEqual(made.problems + out.problems, [])
                 self.assertEqual(tree(os.path.join(out.path, "src")), tree(self.src))
 
+    def test_passes_on_the_internet_mark(self):
+        self.sample()
+        fz.create([self.src], self.zst)
+        with open(self.zst + ":Zone.Identifier", "w") as f:
+            f.write("[ZoneTransfer]\nZoneId=3\nHostUrl=https://example.com/secret\n")
+        out = fz.extract(self.zst, self.dir)
+        self.assertEqual(out.problems + out.warnings, [])
+        for name, data in tree(os.path.join(out.path, "src")).items():
+            if data is not None:
+                path = fz._long(os.path.join(out.path, "src", name))
+                with open(path + ":Zone.Identifier") as f:
+                    self.assertEqual(f.read(), "[ZoneTransfer]\nZoneId=3\n")
+                self.assertAlmostEqual(os.path.getmtime(path), os.path.getmtime(fz._long(os.path.join(self.src, name))), delta=1)
+
+    def test_suspicious_names(self):
+        for name in ("photo.jpg.exe", "bill.pdf      .scr", "a.PDF.lnk", "x\u202egpj.exe", "invoice.pdf.js"):
+            self.assertTrue(fz._suspicious(name, False), name)
+        for name in ("setup.exe", "app.v1.2.exe", "index.html.js", "report.pdf", "עברית.txt", "a.lnk"):
+            self.assertFalse(fz._suspicious(name, False), name)
+        self.assertTrue(fz._suspicious("a.lnk", True))
+
+    def test_asks_before_a_huge_archive(self):
+        self.put("zeros.bin", bytes(8 * fz.MB))
+        for name in ("a.fzip", "a.zip", "a.tar.gz", "zeros.bin.gz"):
+            path = os.path.join(self.dir, name)
+            if name == "zeros.bin.gz":
+                with fz.gzip.open(path, "wb") as f:
+                    f.write(bytes(8 * fz.MB))
+            elif name.endswith("gz"):
+                with tarfile.open(path, "w:gz") as t:
+                    t.add(self.src, "src")
+            else:
+                fz.create([self.src], path)
+            before = os.listdir(self.dir)
+            with self.subTest(name), unittest.mock.patch.object(fz, "HUGE", 4 * fz.MB):
+                with self.assertRaises(fz.Huge):
+                    fz.extract(path, self.dir)
+                self.assertEqual(os.listdir(self.dir), before)
+                self.assertEqual(fz.extract(path, self.dir, huge=True).original, 8 * fz.MB)
+
     def test_join_crc(self):
         data = random.Random(4).randbytes(100_000)
         for cut in (0, 1, 777, 99_999, 100_000):

@@ -19,7 +19,11 @@
       </ProgressBar.Template>
     </ProgressBar>
     <TextBlock x:Name="Detail" Margin="0,12,0,0" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
-    <ItemsControl x:Name="Problems" Margin="0,8,0,0" Foreground="{StaticResource Muted}" Visibility="Collapsed"/>
+    <ItemsControl x:Name="Problems" Margin="0,10,0,0" Foreground="{StaticResource Text}" FontSize="13" Visibility="Collapsed">
+      <ItemsControl.ItemTemplate>
+        <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,6"/></DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
     <Button x:Name="Stop" Style="{StaticResource Ghost}" Content="Cancel" IsCancel="True" Width="120" Margin="0,18,0,0"
             HorizontalAlignment="Right" Click="OnStop"/>
   </StackPanel>

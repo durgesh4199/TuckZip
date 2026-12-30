@@ -34,7 +34,8 @@ public partial class QuickExtract : Window
     {
         Headline.Text = $"Extracting {Path.GetFileName(archive)}";
         Detail.Text = "Starting...";
-        var work = Engine.Run(new { action = "extract", archive, folder = Path.GetDirectoryName(archive) }, OnProgress, job.Token);
+        var work = Engine.RunAsking(this, new() { ["action"] = "extract", ["archive"] = archive, ["folder"] = Path.GetDirectoryName(archive) },
+            OnProgress, job.Token);
         if (await Task.WhenAny(work, Task.Delay(600)) != work) Show();
         try
         {
@@ -42,7 +43,14 @@ public partial class QuickExtract : Window
             var helper = Path.Combine(AppContext.BaseDirectory, "FastZipHere.exe");
             try { Process.Start(new ProcessStartInfo(helper) { ArgumentList = { "--show", result.Path } })?.Dispose(); }
             catch (Win32Exception) { }                  // it only highlights the new folder
-            if (result.Problems.Length == 0 && !result.Repaired) return true;
+            if (result.Problems.Length + result.Warnings.Length == 0 && !result.Repaired) return true;
+            if (result.Warnings.Length > 0)
+            {
+                ShowEnd($"Extracted, but be careful with {result.Warnings.Length:N0} {(result.Warnings.Length == 1 ? "file" : "files")}",
+                    "Only open them if you trust where they came from."
+                    + (result.Problems.Length > 0 ? $" {result.Problems.Length:N0} skipped or incomplete." : ""), [.. result.Warnings, .. result.Problems]);
+                return false;
+            }
             if (result.Problems.Length == 0)
             {
                 ShowEnd("Extracted, and damage was repaired", $"The archive is damaged, so make a new one from the files in {result.Path}", []);
